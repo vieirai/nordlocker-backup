@@ -141,8 +141,9 @@ nothing re-uploads.
 ## Offline tests (repo)
 
 ```bash
-npm test        # config/cron/prune/versioning/asset-fetch/unlock-helper
-npm run check   # syntax
+npm ci          # devDependencies (typescript, @types/node)
+npm test        # tsc build + config/cron/prune/versioning/asset-fetch/unlock-helper
+npm run check   # tsc --noEmit + shell/python syntax
 ```
 
 These cover parsing, scope guards, and fail-closed asset handling with

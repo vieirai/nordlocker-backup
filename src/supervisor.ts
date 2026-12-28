@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // nordlocker-backup supervisor: one container, three jobs.
 //
-//   1. Run the WebDAV bridge (bridge/server.mjs) on 127.0.0.1 only,
+//   1. Run the WebDAV bridge (bridge/server.ts) on 127.0.0.1 only,
 //      restarting it if it wedges (health failures, or rclone showing no
 //      byte progress for BACKUP_STALL_TIMEOUT during a copy).
 //   2. Run scheduled `rclone copy` backups (never sync, never delete)
@@ -15,24 +15,72 @@
 //                       exec'd into the serve container, else starts one)
 //   check            rclone check --one-way for BACKUP_SOURCES
 //   archive          one dated-archive run now (+ prune if enabled)
-//   login            interactive Nord Account login (see src/login.mjs)
+//   login            interactive Nord Account login (see src/login.ts)
 //   quota | status   query the running bridge / print state summary
 //   prune [--dry-run]   run scoped retention prune now (dry-run default)
 //   validate         parse + print effective config, exit (no network)
 //   fetch-assets     download + verify pinned Nord assets, exit
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes, type Hash } from "node:crypto";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { loadConfig, configSummary, pruneRootsFor, ConfigError,
-  DEFAULT_ARCHIVE_EXCLUDES, ARTWORK_ARCHIVE_EXCLUDES } from "./config.mjs";
-import { nextCronRun, zonedParts } from "./cron.mjs";
-import { ensureAssets } from "./fetch-assets.mjs";
+  DEFAULT_ARCHIVE_EXCLUDES, ARTWORK_ARCHIVE_EXCLUDES } from "./config.js";
+import { nextCronRun, zonedParts } from "./cron.js";
+import { ensureAssets } from "./fetch-assets.js";
 import { walkFiles, matchesArchiveExclude, isBenignSqliteQuickCheck,
-  includeSharedDumpsForSource } from "./archive-db.mjs";
+  includeSharedDumpsForSource } from "./archive-db.js";
 
-const ROOT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+// Local structural types. The sibling modules do not export types yet
+// (parallel conversion work); Config/Source derive from loadConfig's
+// return type so they track config.ts automatically once it is typed.
+type Config = ReturnType<typeof loadConfig>;
+type Source = Config["backupSources"][number];
+type CronSchedule = NonNullable<Config["backupSchedule"]>;
+type RunStatus = "success" | "failure";
+interface RunResult { ok: boolean; summary: string; }
+interface RcloneResult {
+  rc: number; output: string; stalled: boolean; lastStats: string;
+}
+interface BridgeRequestOptions {
+  method?: string; body?: unknown; token?: string; timeoutMs?: number;
+}
+interface BridgeResponse { status: number; data: unknown; text: string; }
+interface QuotaData { used?: number | null; available?: number | null; }
+interface PruneResponse {
+  pruned?: { path: string }[];
+  trashAfter?: { size?: number | null };
+}
+interface ArchiveChunk { file: string; bytes: number; sha256: string; }
+interface ScheduledJob {
+  kind: string; cron: CronSchedule;
+  run: () => Promise<boolean>; next?: Date;
+}
+// Boundary types for sibling functions whose untyped defaults
+// (skipPath = null, credentials = null, log = () => {}) infer wrongly.
+// Casts via unknown; drop them once those modules export real types.
+interface WalkResult {
+  files: string[]; truncated: boolean; unreadableDirs: number;
+}
+type WalkFilesFn = (root: string, predicate: (file: string) => boolean,
+  options?: { cap?: number; skipPath?: (full: string) => boolean }) =>
+  WalkResult;
+interface LoginOptions {
+  log?: (msg: string) => void;
+  credentials?: Config["credentials"];
+  replaceExisting?: boolean;
+}
+type RunLoginFn = (options?: LoginOptions) => Promise<void>;
+type EnsureAssetsFn = (options: {
+  webDir: string; baseUrl: string; log?: (msg: string) => void;
+}) => Promise<{ downloaded: string[]; present: string[] }>;
+const walkFilesTyped = walkFiles as unknown as WalkFilesFn;
+const ensureAssetsTyped = ensureAssets as unknown as EnsureAssetsFn;
+
+const ROOT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)),
+  "..", "..");
 const CONFIG_DIR = process.env.NL_CONFIG_DIR || "/config";
 const WEB_DIR = process.env.NL_WEB_DIR || path.join(CONFIG_DIR, "web");
 const OPFS_DIR = process.env.NL_OPFS_ROOT || path.join(CONFIG_DIR, "opfs");
@@ -40,28 +88,29 @@ const LOG_DIR = path.join(CONFIG_DIR, "logs");
 const BRIDGE_PORT = Number(process.env.NL_BRIDGE_PORT || 8787);
 const BRIDGE_URL = `http://127.0.0.1:${BRIDGE_PORT}`;
 
-const log = (obj) => console.log(JSON.stringify(
+const log = (obj: Record<string, unknown>): void => console.log(JSON.stringify(
   { ts: new Date().toISOString(), ...obj }));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const fmtBytes = (n) => n == null ? "?" :
+const sleep = (ms: number): Promise<void> =>
+  new Promise((r) => setTimeout(() => r(), ms));
+const fmtBytes = (n: number | null | undefined): string => n == null ? "?" :
   n >= 1e12 ? (n / 1e12).toFixed(2) + " TB" :
   n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" :
   n >= 1e6 ? (n / 1e6).toFixed(2) + " MB" :
   n >= 1e3 ? (n / 1e3).toFixed(1) + " kB" : n + " B";
 
-let config;
+let config: Config;
 try {
   config = loadConfig();
 } catch (e) {
   if (e instanceof ConfigError) {
-    console.error(`configuration error: ${e.message}`);
+    console.error(`configuration error: ${(e as Error).message}`);
     process.exit(2);
   }
   throw e;
 }
 
 // --- state layout ------------------------------------------------------------
-function ensureDirs() {
+function ensureDirs(): void {
   for (const d of [CONFIG_DIR, WEB_DIR, OPFS_DIR, LOG_DIR,
                    path.join(CONFIG_DIR, "prune-manifests")]) {
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
@@ -75,7 +124,7 @@ const stateFiles = () => ({
 const hasLoginState = () =>
   Object.values(stateFiles()).every((f) => fs.existsSync(f));
 
-function bridgeToken() {
+function bridgeToken(): string {
   if (config.bridgeToken) return config.bridgeToken;
   const file = path.join(CONFIG_DIR, "bridge-token.txt");
   if (fs.existsSync(file)) {
@@ -92,7 +141,7 @@ function bridgeToken() {
 
 // rclone config for the internal bridge. vendor=nextcloud +
 // nextcloud_chunk_size=0 are required (see README "How it works").
-function writeRcloneConfig(token) {
+function writeRcloneConfig(token: string): string {
   const obscure = spawnSync("rclone", ["obscure", token],
     { encoding: "utf8" });
   if (obscure.status !== 0) {
@@ -115,38 +164,39 @@ function writeRcloneConfig(token) {
 }
 
 // --- bridge lifecycle ---------------------------------------------------------
-let bridgeProc = null;
+let bridgeProc: ChildProcess | null = null;
 let bridgeRestarts = 0;
-let lastBridgeExitCode = null;
+let lastBridgeExitCode: number | null = null;
 let shuttingDown = false;
 const bridgeLockFile = path.join(CONFIG_DIR, ".bridge-running");
-let bridgeLockTimer = null;
+let bridgeLockTimer: NodeJS.Timeout | null = null;
 
-function writeBridgeLock() {
+function writeBridgeLock(): void {
   try {
     fs.writeFileSync(bridgeLockFile, JSON.stringify(
       { pid: process.pid, ts: Date.now() }), { mode: 0o600 });
   } catch {}
 }
-function startBridgeLockHeartbeat() {
+function startBridgeLockHeartbeat(): void {
   writeBridgeLock();
   bridgeLockTimer = setInterval(writeBridgeLock, 30000);
   bridgeLockTimer.unref?.();
 }
-function clearBridgeLock() {
+function clearBridgeLock(): void {
   if (bridgeLockTimer) clearInterval(bridgeLockTimer);
   try { fs.rmSync(bridgeLockFile, { force: true }); } catch {}
 }
 // True if another process (the serve container) has a live bridge session.
 // Login must refuse then: two sessions sharing token state race on renewal.
-export function bridgeSessionActive() {
+export function bridgeSessionActive(): boolean {
   try {
-    const lock = JSON.parse(fs.readFileSync(bridgeLockFile, "utf8"));
+    const lock = JSON.parse(fs.readFileSync(bridgeLockFile, "utf8")) as
+      { pid: number; ts: number };
     return Date.now() - lock.ts < 90000 && lock.pid !== process.pid;
   } catch { return false; }
 }
 
-function bridgeEnv(token) {
+function bridgeEnv(token: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     NL_CONFIG_DIR: CONFIG_DIR,
@@ -167,8 +217,10 @@ function bridgeEnv(token) {
   };
 }
 
-async function bridgeRequest(urlPath, { method = "GET", body = null,
-                                        token, timeoutMs = 30000 } = {}) {
+async function bridgeRequest(urlPath: string,
+    { method = "GET", body = null, token,
+      timeoutMs = 30000 }: BridgeRequestOptions = {}):
+    Promise<BridgeResponse> {
   const res = await fetch(`${BRIDGE_URL}${urlPath}`, {
     method,
     headers: {
@@ -180,36 +232,36 @@ async function bridgeRequest(urlPath, { method = "GET", body = null,
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
-  let data = null;
+  let data: unknown = null;
   try { data = JSON.parse(text); } catch {}
   return { status: res.status, data, text };
 }
 
-async function bridgeHealthy(token) {
+async function bridgeHealthy(token: string): Promise<boolean> {
   try {
     const r = await bridgeRequest("/__health", { token, timeoutMs: 5000 });
     return r.status === 200;
   } catch { return false; }
 }
 
-function spawnBridge(token) {
+function spawnBridge(token: string) {
   // Clear stale Web Locks from a previous bridge instance: a wedged or
   // killed bridge can leave lock dirs that block NLCore unlock.
   try {
     fs.rmSync(path.join(OPFS_DIR, ".web-locks"),
       { recursive: true, force: true });
   } catch {}
-  const proc = spawn("node", [path.join(ROOT_DIR, "bridge", "server.mjs")], {
+  const proc = spawn("node", [path.join(ROOT_DIR, "dist", "bridge", "server.js")], {
     env: bridgeEnv(token),
     stdio: ["ignore", "pipe", "pipe"],
   });
   bridgeProc = proc;
-  const forward = (stream) => {
+  const forward = (stream: Readable): void => {
     let buf = "";
-    stream.on("data", (d) => {
+    stream.on("data", (d: Buffer) => {
       buf += d;
       const lines = buf.split("\n");
-      buf = lines.pop();
+      buf = lines.pop() ?? "";
       for (const line of lines) if (line.trim()) console.log(line);
     });
   };
@@ -223,7 +275,8 @@ function spawnBridge(token) {
   return proc;
 }
 
-async function waitBridgeHealthy(token, timeoutMs = 180000) {
+async function waitBridgeHealthy(token: string,
+    timeoutMs = 180000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await bridgeHealthy(token)) return true;
@@ -233,7 +286,7 @@ async function waitBridgeHealthy(token, timeoutMs = 180000) {
   return false;
 }
 
-async function startBridge(token) {
+async function startBridge(token: string): Promise<void> {
   spawnBridge(token);
   startBridgeLockHeartbeat();
   if (!await waitBridgeHealthy(token)) {
@@ -247,19 +300,20 @@ async function startBridge(token) {
         versioning: config.versioning, pruneRoots: pruneRootsFor(config) });
 }
 
-async function stopBridge() {
+async function stopBridge(): Promise<void> {
   clearBridgeLock();
   if (!bridgeProc) return;
   const proc = bridgeProc;
   bridgeProc = null;
   proc.kill("SIGTERM");
   await Promise.race([
-    new Promise((r) => proc.once("exit", r)),
+    new Promise<void>((r) => proc.once("exit", () => r())),
     sleep(15000).then(() => { try { proc.kill("SIGKILL"); } catch {} }),
   ]);
 }
 
-async function restartBridge(token, reason) {
+async function restartBridge(token: string,
+    reason: string): Promise<void> {
   bridgeRestarts++;
   log({ event: "bridge-restart", reason, count: bridgeRestarts });
   await stopBridge();
@@ -270,7 +324,7 @@ async function restartBridge(token, reason) {
 // Ensure a bridge is available for a one-shot mode. Reuses the serve
 // container's bridge when exec'd into it; otherwise starts a temporary one.
 // Returns true if we started it (caller must stop it).
-async function ensureBridge(token) {
+async function ensureBridge(token: string): Promise<boolean> {
   if (await bridgeHealthy(token)) {
     log({ event: "bridge-reused", note: "using already-running bridge" });
     return false;
@@ -287,17 +341,18 @@ async function ensureBridge(token) {
 
 // --- run lock (one backup/archive/check at a time, across exec + scheduler) --
 const runLockFile = path.join(CONFIG_DIR, ".backup-running");
-function acquireRunLock(kind) {
+function acquireRunLock(kind: string): () => void {
   try {
     const fd = fs.openSync(runLockFile, "wx", 0o600);
     fs.writeSync(fd, JSON.stringify(
       { pid: process.pid, kind, ts: Date.now() }));
     fs.closeSync(fd);
   } catch (e) {
-    if (e.code !== "EEXIST") throw e;
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     let stale = false;
     try {
-      const lock = JSON.parse(fs.readFileSync(runLockFile, "utf8"));
+      const lock = JSON.parse(fs.readFileSync(runLockFile, "utf8")) as
+        { pid: number; kind: string; ts: number };
       stale = Date.now() - lock.ts > 10 * 60 * 1000;
       if (!stale) {
         throw new Error(
@@ -305,7 +360,7 @@ function acquireRunLock(kind) {
           `started ${new Date(lock.ts).toISOString()}); skipping`);
       }
     } catch (err) {
-      if (err.message.includes("in progress")) throw err;
+      if ((err as Error).message.includes("in progress")) throw err;
       stale = true;
     }
     if (stale) {
@@ -316,7 +371,8 @@ function acquireRunLock(kind) {
   }
   const timer = setInterval(() => {
     try {
-      const lock = JSON.parse(fs.readFileSync(runLockFile, "utf8"));
+      const lock = JSON.parse(fs.readFileSync(runLockFile, "utf8")) as
+        { pid: number; kind: string; ts: number };
       lock.ts = Date.now();
       fs.writeFileSync(runLockFile, JSON.stringify(lock), { mode: 0o600 });
     } catch {}
@@ -329,7 +385,8 @@ function acquireRunLock(kind) {
 }
 
 // --- notifications -------------------------------------------------------------
-async function notify(kind, status, summary, extra = {}) {
+async function notify(kind: string, status: RunStatus, summary: string,
+    extra: Record<string, unknown> = {}): Promise<void> {
   const wanted = status === "success" ? config.notifyOnSuccess
     : config.notifyOnFailure;
   log({ event: "run-finished", kind, status, summary, ...extra });
@@ -352,11 +409,12 @@ async function notify(kind, status, summary, extra = {}) {
       log({ event: "notify-error", status: res.status });
     }
   } catch (e) {
-    log({ event: "notify-error", error: String(e.message).slice(0, 200) });
+    log({ event: "notify-error", error: String((e as Error).message).slice(0, 200) });
   }
 }
 
-function recordLastRun(kind, status, summary, startedAt) {
+function recordLastRun(kind: string, status: RunStatus, summary: string,
+    startedAt: string): void {
   try {
     fs.writeFileSync(path.join(CONFIG_DIR, `last-${kind}.json`),
       JSON.stringify({ kind, status, summary, startedAt,
@@ -369,8 +427,9 @@ function recordLastRun(kind, status, summary, startedAt) {
 // 409 "destination exists" is not a failure: the file is already in the
 // vault (e.g. uploaded by an earlier wedged run). Such paths are queued in
 // /config/recheck-queue.txt and verified by the next successful check.
-function classifyRcloneOutput(text) {
-  const conflicts = [];
+function classifyRcloneOutput(text: string):
+    { conflicts: string[]; otherErrors: number } {
+  const conflicts: string[] = [];
   let otherErrors = 0;
   for (const line of text.split("\n")) {
     if (!line.includes(" ERROR :")) continue;
@@ -380,25 +439,25 @@ function classifyRcloneOutput(text) {
   }
   return { conflicts: [...new Set(conflicts)], otherErrors };
 }
-function queueRecheck(paths) {
+function queueRecheck(paths: string[]): void {
   if (!paths.length) return;
   const file = path.join(CONFIG_DIR, "recheck-queue.txt");
-  let existing = [];
+  let existing: string[] = [];
   try { existing = fs.readFileSync(file, "utf8").split("\n").filter(Boolean); }
   catch {}
   const merged = [...new Set([...existing, ...paths])].sort();
   fs.writeFileSync(file, merged.join("\n") + "\n", { mode: 0o600 });
 }
-function recheckQueueCount() {
+function recheckQueueCount(): number {
   try {
     return fs.readFileSync(path.join(CONFIG_DIR, "recheck-queue.txt"), "utf8")
       .split("\n").filter(Boolean).length;
   } catch { return 0; }
 }
 
-const SIZE_UNITS = { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3,
+const SIZE_UNITS: Record<string, number> = { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3,
                      TiB: 1024 ** 4 };
-function parseTransferred(line) {
+function parseTransferred(line: string): number | null {
   const m = line.match(/Transferred:\s+([\d.]+)\s*(B|KiB|MiB|GiB|TiB)\s*\//);
   return m ? Number(m[1]) * SIZE_UNITS[m[2]] : null;
 }
@@ -407,8 +466,11 @@ function parseTransferred(line) {
 // If transferred bytes do not advance for stallTimeoutSec, kill rclone and
 // report stalled=true so the caller can restart the bridge and resume
 // (copy skips already-uploaded files via sidecar meta).
-function runRclone(args, { logFile, stallTimeoutSec = 0 } = {}) {
-  return new Promise((resolve) => {
+function runRclone(args: string[],
+    { logFile, stallTimeoutSec = 0 }:
+    { logFile?: string; stallTimeoutSec?: number } = {}):
+    Promise<RcloneResult> {
+  return new Promise<RcloneResult>((resolve) => {
     const proc = spawn("rclone", args, {
       env: { ...process.env, RCLONE_CONFIG: path.join(CONFIG_DIR, "rclone.conf") },
       stdio: ["ignore", "pipe", "pipe"],
@@ -418,7 +480,7 @@ function runRclone(args, { logFile, stallTimeoutSec = 0 } = {}) {
     let lastChange = Date.now();
     let stalled = false;
     let lastStats = "";
-    const onData = (d) => {
+    const onData = (d: Buffer): void => {
       const text = d.toString();
       output += text;
       if (logFile) { try { fs.appendFileSync(logFile, text); } catch {} }
@@ -448,7 +510,7 @@ function runRclone(args, { logFile, stallTimeoutSec = 0 } = {}) {
     }, 10000) : null;
     proc.on("error", (e) => {
       if (watchdog) clearInterval(watchdog);
-      resolve({ rc: 127, output: output + String(e.message),
+      resolve({ rc: 127, output: output + String((e as Error).message),
                 stalled, lastStats });
     });
     proc.on("close", (code) => {
@@ -458,7 +520,7 @@ function runRclone(args, { logFile, stallTimeoutSec = 0 } = {}) {
   });
 }
 
-function rcloneBaseArgs() {
+function rcloneBaseArgs(): string[] {
   return [
     "--transfers", String(config.rcloneTransfers),
     "--checkers", String(config.rcloneCheckers),
@@ -472,8 +534,10 @@ function rcloneBaseArgs() {
 
 // Copy one source with stall recovery: on wedge, restart bridge, resume.
 // Returns {ok, summary}.
-async function copySource(token, { local, remote, excludes = [] },
-                          { dryRun, logFile }) {
+async function copySource(token: string,
+    { local, remote, excludes = [] }: Source,
+    { dryRun, logFile }: { dryRun: boolean; logFile: string }):
+    Promise<RunResult> {
   const dest = `nordlocker:${remote}`;
   let stalls = 0;
   while (true) {
@@ -513,8 +577,9 @@ async function copySource(token, { local, remote, excludes = [] },
   }
 }
 
-async function checkSources(sources, logFile) {
-  const summaries = [];
+async function checkSources(sources: Source[], logFile: string):
+    Promise<{ ok: boolean; summaries: string[] }> {
+  const summaries: string[] = [];
   for (const { local, remote, excludes = [] } of sources) {
     log({ event: "check-start", local, remote });
     const result = await runRclone(
@@ -540,12 +605,13 @@ async function checkSources(sources, logFile) {
   return { ok: true, summaries };
 }
 
-async function quotaSummary(token) {
+async function quotaSummary(token: string): Promise<string> {
   try {
     const r = await bridgeRequest("/__quota", { token });
-    if (r.status === 200 && r.data) {
-      return `quota used ${fmtBytes(r.data.used)}, ` +
-             `available ${fmtBytes(r.data.available)}`;
+    const data = r.data as QuotaData | null;
+    if (r.status === 200 && data) {
+      return `quota used ${fmtBytes(data.used)}, ` +
+             `available ${fmtBytes(data.available)}`;
     }
   } catch {}
   return "quota unavailable";
@@ -564,19 +630,20 @@ async function quotaSummary(token) {
 // optional pre-archive hook (prepareDbDumps below). Everything else is
 // tarred while running: config files may be seconds inconsistent with each
 // other, never torn mid-file in a way that matters for restore.
-function dateStamp() {
+function dateStamp(): string {
   const p = zonedParts(new Date(), config.tz);
-  const pad = (n) => String(n).padStart(2, "0");
+  const pad = (n: number): string => String(n).padStart(2, "0");
   return `${p.year}-${pad(p.month)}-${pad(p.day)}`;
 }
 
-async function remoteExists(remotePath) {
+async function remoteExists(remotePath: string): Promise<boolean> {
   const result = await runRclone(
     ["lsf", `nordlocker:${remotePath}`], {});
   return result.rc === 0 && result.output.trim().length > 0;
 }
 
-function archiveExcludePatterns(sourceExcludes = [], extraExcludes = []) {
+function archiveExcludePatterns(sourceExcludes: string[] = [],
+    extraExcludes: string[] = []): string[] {
   return [
     ...(config.archiveDefaultExcludes ? DEFAULT_ARCHIVE_EXCLUDES : []),
     ...(config.archiveExcludeArtwork ? ARTWORK_ARCHIVE_EXCLUDES : []),
@@ -587,8 +654,11 @@ function archiveExcludePatterns(sourceExcludes = [], extraExcludes = []) {
 }
 
 function stageArchive({ local, stagingDir, sourceExcludes = [],
-                        extraExcludes = [], dumpsRoot = null }) {
-  return new Promise((resolve, reject) => {
+    extraExcludes = [], dumpsRoot = null }: {
+  local: string; stagingDir: string; sourceExcludes?: string[];
+  extraExcludes?: string[]; dumpsRoot?: string | null;
+}): Promise<ArchiveChunk[]> {
+  return new Promise<ArchiveChunk[]>((resolve, reject) => {
     fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
     const parent = path.dirname(local);
     const base = path.basename(local);
@@ -602,11 +672,13 @@ function stageArchive({ local, stagingDir, sourceExcludes = [],
     const zstd = spawn("zstd", ["-3", "-c", "-q"],
       { stdio: ["pipe", "pipe", "pipe"] });
     let tarErr = "", zstdErr = "";
-    tar.stderr.on("data", (d) => { tarErr += d; });
-    zstd.stderr.on("data", (d) => { zstdErr += d; });
+    tar.stderr.on("data", (d: Buffer) => { tarErr += d; });
+    zstd.stderr.on("data", (d: Buffer) => { zstdErr += d; });
     tar.stdout.pipe(zstd.stdin);
-    const chunks = [];
-    let chunkIndex = 0, current = null, currentHash = null, currentSize = 0;
+    const chunks: ArchiveChunk[] = [];
+    let chunkIndex = 0, currentSize = 0;
+    let current: { name: string; file: string; fd: number } | null = null;
+    let currentHash: Hash | null = null;
     const openChunk = () => {
       const name = `chunk-${String(chunkIndex++).padStart(3, "0")}`;
       const file = path.join(stagingDir, name);
@@ -620,18 +692,18 @@ function stageArchive({ local, stagingDir, sourceExcludes = [],
       fs.closeSync(current.fd);
       fs.chmodSync(current.file, 0o600);
       chunks.push({ file: current.name, bytes: currentSize,
-                    sha256: currentHash.digest("hex") });
+                    sha256: (currentHash as Hash).digest("hex") });
       current = null;
     };
     openChunk();
-    zstd.stdout.on("data", (data) => {
+    zstd.stdout.on("data", (data: Buffer) => {
       let offset = 0;
       while (offset < data.length) {
         const room = config.archiveChunkSize - currentSize;
         const take = Math.min(room, data.length - offset);
         const slice = data.subarray(offset, offset + take);
-        fs.writeSync(current.fd, slice);
-        currentHash.update(slice);
+        fs.writeSync((current as { fd: number }).fd, slice);
+        (currentHash as Hash).update(slice);
         currentSize += take;
         offset += take;
         if (currentSize >= config.archiveChunkSize) {
@@ -640,21 +712,22 @@ function stageArchive({ local, stagingDir, sourceExcludes = [],
         }
       }
     });
-    let tarCode = null, zstdCode = null;
-    const maybeDone = () => {
-      if (tarCode === null || zstdCode === null) return;
+    let tarCode: number | null = null, zstdCode: number | null = null;
+    const maybeDone = (): void => {
+      const tc = tarCode, zc = zstdCode;
+      if (tc === null || zc === null) return;
       closeChunk();
       // tar exit 1 = files changed while reading (common for live appdata);
       // the archive is still usable. Exit >=2 is a real failure.
-      if (tarCode >= 2) {
+      if (tc >= 2) {
         return reject(new Error(
-          `tar failed rc=${tarCode}: ${tarErr.slice(0, 300)}`));
+          `tar failed rc=${tc}: ${tarErr.slice(0, 300)}`));
       }
-      if (zstdCode !== 0) {
+      if (zc !== 0) {
         return reject(new Error(
-          `zstd failed rc=${zstdCode}: ${zstdErr.slice(0, 300)}`));
+          `zstd failed rc=${zc}: ${zstdErr.slice(0, 300)}`));
       }
-      if (tarCode === 1) {
+      if (tc === 1) {
         log({ event: "archive-tar-warning",
               note: "some files changed while being archived (tar rc=1)" });
       }
@@ -678,14 +751,17 @@ function stageArchive({ local, stagingDir, sourceExcludes = [],
 // run before staging; files it writes to $ARCHIVE_HOOK_OUTPUT_DIR are
 // included as <base>/_db-dumps/_hook-output/.
 function prepareDbDumps({ local, remote, stagingDir, sourceExcludes = [],
-                          includeSharedDumps = true }) {
+    includeSharedDumps = true }: {
+  local: string; remote: string; stagingDir: string;
+  sourceExcludes?: string[]; includeSharedDumps?: boolean;
+}): { extraExcludes: string[]; dumpsRoot: string | null; notes: string[] } {
   const base = path.basename(local);
   const dumpsRoot = stagingDir + "-dumps"; // sibling: never uploaded raw
   const dumpsDir = path.join(dumpsRoot, base, "_db-dumps");
-  const extraExcludes = [];
-  const notes = [];
+  const extraExcludes: string[] = [];
+  const notes: string[] = [];
   let used = false;
-  const fail = (msg) => {
+  const fail = (msg: string): void => {
     if (config.archiveSqliteStrict) throw new Error(msg);
     log({ event: "archive-db-warning", warning: msg });
     notes.push(`warning: ${msg}`);
@@ -693,9 +769,9 @@ function prepareDbDumps({ local, remote, stagingDir, sourceExcludes = [],
 
   if (config.archiveSqliteBackup) {
     const excludePatterns = archiveExcludePatterns(sourceExcludes);
-    const discovery = walkFiles(local,
-      (f) => /\.(db|sqlite|sqlite3)$/i.test(f),
-      { skipPath: (full) => matchesArchiveExclude(
+    const discovery = walkFilesTyped(local,
+      (f: string) => /\.(db|sqlite|sqlite3)$/i.test(f),
+      { skipPath: (full: string) => matchesArchiveExclude(
           `${base}/${path.relative(local, full)}`, excludePatterns) });
     const dbFiles = discovery.files;
     if (discovery.truncated) {
@@ -768,7 +844,7 @@ function prepareDbDumps({ local, remote, stagingDir, sourceExcludes = [],
   for (const dump of includeSharedDumps ? config.postgresDumps : []) {
     fs.mkdirSync(dumpsDir, { recursive: true, mode: 0o700 });
     const dest = path.join(dumpsDir, `postgres-${dump.name}.dump`);
-    const env = { ...process.env };
+    const env: NodeJS.ProcessEnv = { ...process.env };
     if (dump.passwordFile) {
       env.PGPASSWORD = fs.readFileSync(dump.passwordFile, "utf8")
         .replace(/\r?\n$/, "");
@@ -825,8 +901,11 @@ function prepareDbDumps({ local, remote, stagingDir, sourceExcludes = [],
   return { extraExcludes, dumpsRoot: used ? dumpsRoot : null, notes };
 }
 
-async function archiveSource(token, { local, remote, excludes = [] },
-                             { logFile, includeSharedDumps = true }) {
+async function archiveSource(token: string,
+    { local, remote, excludes = [] }: Source,
+    { logFile, includeSharedDumps = true }:
+    { logFile: string; includeSharedDumps?: boolean }):
+    Promise<RunResult & { stagingDir?: string }> {
   const date = dateStamp();
   const setRemote = `${remote}/${date}`;
   if (await remoteExists(`${setRemote}/manifest.json`)) {
@@ -845,7 +924,7 @@ async function archiveSource(token, { local, remote, excludes = [] },
   const dumps = prepareDbDumps({ local, remote, stagingDir,
     sourceExcludes: excludes, includeSharedDumps });
   for (const note of dumps.notes) log({ event: "archive-db", note });
-  let chunks;
+  let chunks: ArchiveChunk[];
   try {
     chunks = await stageArchive({ local, stagingDir,
       sourceExcludes: excludes,
@@ -901,7 +980,7 @@ async function archiveSource(token, { local, remote, excludes = [] },
     ["lsf", "--format", "ps", "--separator", " ", `nordlocker:${setRemote}`],
     {});
   const remoteFiles = new Map(listing.output.trim().split("\n")
-    .filter(Boolean).map((line) => {
+    .filter(Boolean).map((line): [string, number] => {
       const idx = line.lastIndexOf(" ");
       return [line.slice(0, idx), Number(line.slice(idx + 1))];
     }));
@@ -913,7 +992,7 @@ async function archiveSource(token, { local, remote, excludes = [] },
                  `expected ${chunk.bytes}); staging kept` };
     }
   }
-  const last = chunks.at(-1);
+  const last = chunks.at(-1) as ArchiveChunk;
   const verifyFile = path.join(stagingDir, ".verify-download");
   const dl = await runRclone(
     ["copyto", `nordlocker:${setRemote}/${last.file}`, verifyFile,
@@ -935,7 +1014,8 @@ async function archiveSource(token, { local, remote, excludes = [] },
              `${fmtBytes(manifest.totalBytes)}, verified)` };
 }
 
-async function runPrune(token, { dryRun }) {
+async function runPrune(token: string,
+    { dryRun }: { dryRun: boolean }): Promise<string> {
   const roots = pruneRootsFor(config);
   if (!roots.length) {
     throw new Error(
@@ -949,21 +1029,25 @@ async function runPrune(token, { dryRun }) {
   if (r.status !== 200) {
     throw new Error(`prune failed HTTP ${r.status}: ${r.text.slice(0, 300)}`);
   }
-  const pruned = (r.data.pruned || []).map((p) => p.path).join(", ") || "none";
+  const data = r.data as PruneResponse;
+  const pruned = (data.pruned || []).map((p) => p.path).join(", ") || "none";
   return `prune ${dryRun ? "(dry-run) " : ""}keepLatest=` +
     `${config.retentionKeep}: ${dryRun ? "would prune" : "pruned"} ${pruned}; ` +
-    `trash ${fmtBytes(r.data.trashAfter?.size)} ` +
+    `trash ${fmtBytes(data.trashAfter?.size)} ` +
     `(counts against quota until 30-day expiry)`;
 }
 
 // --- backup / archive / check runs ----------------------------------------------
-async function runBackup(token, { dryRun = false, includeArchive = false,
-                                  sources = config.backupSources } = {}) {
+async function runBackup(token: string,
+    { dryRun = false, includeArchive = false,
+      sources = config.backupSources }:
+    { dryRun?: boolean; includeArchive?: boolean; sources?: Source[] } = {}):
+    Promise<boolean> {
   const startedAt = new Date().toISOString();
   const release = acquireRunLock("backup");
   const logFile = path.join(LOG_DIR,
     `backup-${dateStamp()}.log`);
-  const summaries = [];
+  const summaries: string[] = [];
   let ok = true;
   try {
     if (!sources.length && !includeArchive) {
@@ -991,7 +1075,7 @@ async function runBackup(token, { dryRun = false, includeArchive = false,
     }
   } catch (e) {
     ok = false;
-    summaries.push(String(e.message).slice(0, 500));
+    summaries.push(String((e as Error).message).slice(0, 500));
   } finally {
     release();
   }
@@ -1005,8 +1089,9 @@ async function runBackup(token, { dryRun = false, includeArchive = false,
   return ok;
 }
 
-async function runArchiveInner(token, logFile) {
-  const summaries = [];
+async function runArchiveInner(token: string, logFile: string):
+    Promise<{ ok: boolean; summaries: string[] }> {
+  const summaries: string[] = [];
   let ok = true;
   for (const [index, source] of config.archiveSources.entries()) {
     if (!fs.existsSync(source.local)) {
@@ -1021,7 +1106,7 @@ async function runArchiveInner(token, logFile) {
       if (!result.ok) ok = false;
     } catch (e) {
       ok = false;
-      summaries.push(`archive ${source.remote}: ${String(e.message).slice(0, 300)}`);
+      summaries.push(`archive ${source.remote}: ${String((e as Error).message).slice(0, 300)}`);
     }
   }
   // Prune only after every archive set uploaded+verified successfully.
@@ -1030,24 +1115,24 @@ async function runArchiveInner(token, logFile) {
       summaries.push(await runPrune(token, { dryRun: false }));
     } catch (e) {
       ok = false;
-      summaries.push(String(e.message).slice(0, 300));
+      summaries.push(String((e as Error).message).slice(0, 300));
     }
   }
   return { ok, summaries };
 }
 
-async function runArchive(token) {
+async function runArchive(token: string): Promise<boolean> {
   const startedAt = new Date().toISOString();
   const release = acquireRunLock("archive");
   const logFile = path.join(LOG_DIR, `archive-${dateStamp()}.log`);
-  let result;
+  let result: { ok: boolean; summaries: string[] };
   try {
     if (!config.archiveSources.length) {
       throw new Error("ARCHIVE_SOURCES is not set; nothing to archive");
     }
     result = await runArchiveInner(token, logFile);
   } catch (e) {
-    result = { ok: false, summaries: [String(e.message).slice(0, 500)] };
+    result = { ok: false, summaries: [String((e as Error).message).slice(0, 500)] };
   } finally {
     release();
   }
@@ -1059,18 +1144,20 @@ async function runArchive(token) {
   return result.ok;
 }
 
-async function runCheck(token, { sources = config.backupSources } = {}) {
+async function runCheck(token: string,
+    { sources = config.backupSources }: { sources?: Source[] } = {}):
+    Promise<boolean> {
   const startedAt = new Date().toISOString();
   const release = acquireRunLock("check");
   const logFile = path.join(LOG_DIR, `check-${dateStamp()}.log`);
-  let result;
+  let result: { ok: boolean; summaries: string[] };
   try {
     if (!sources.length) {
       throw new Error("BACKUP_SOURCES is not set; nothing to check");
     }
     result = await checkSources(sources, logFile);
   } catch (e) {
-    result = { ok: false, summaries: [String(e.message).slice(0, 500)] };
+    result = { ok: false, summaries: [String((e as Error).message).slice(0, 500)] };
   } finally {
     release();
   }
@@ -1092,15 +1179,19 @@ async function runCheck(token, { sources = config.backupSources } = {}) {
 const loginAttemptFile = path.join(CONFIG_DIR, ".login-attempt.json");
 let envLoginAttemptedThisStart = false;
 
-async function maybeEnvLogin(reason) {
+async function maybeEnvLogin(reason: string): Promise<boolean> {
   if (!config.credentials) return false;
   if (envLoginAttemptedThisStart) {
     log({ event: "env-login-skipped",
           note: "already attempted once this start" });
     return false;
   }
-  let state = { failures: 0, nextAllowed: 0 };
-  try { state = JSON.parse(fs.readFileSync(loginAttemptFile, "utf8")); }
+  let state: { failures: number; nextAllowed: number } =
+    { failures: 0, nextAllowed: 0 };
+  try {
+    state = JSON.parse(fs.readFileSync(loginAttemptFile, "utf8")) as
+      { failures: number; nextAllowed: number };
+  }
   catch {}
   if (Date.now() < (state.nextAllowed || 0)) {
     log({ event: "env-login-backoff",
@@ -1113,10 +1204,11 @@ async function maybeEnvLogin(reason) {
   log({ event: "env-login-start", reason,
         note: "authenticating with NORDLOCKER_USERNAME/PASSWORD" });
   try {
-    const { runLogin } = await import("./login.mjs");
-    await runLogin({ credentials: config.credentials,
+    const { runLogin } = await import("./login.js");
+    await (runLogin as unknown as RunLoginFn)({
+      credentials: config.credentials,
                      replaceExisting: true,
-                     log: (msg) => log({ event: "env-login", msg }) });
+                     log: (msg: string) => log({ event: "env-login", msg }) });
     fs.rmSync(loginAttemptFile, { force: true });
     log({ event: "env-login-ok" });
     await notify("login", "success",
@@ -1132,7 +1224,7 @@ async function maybeEnvLogin(reason) {
         nextAllowed: Date.now() + backoffMs,
       }), { mode: 0o600 });
     } catch {}
-    const msg = String(e.message || e).slice(0, 300);
+    const msg = String((e as Error).message || e).slice(0, 300);
     log({ event: "env-login-failed", error: msg, failures,
           nextAllowed: new Date(Date.now() + backoffMs).toISOString() });
     await notify("login", "failure",
@@ -1146,7 +1238,7 @@ async function maybeEnvLogin(reason) {
 // Start the bridge; if it dies on auth (exit 3: renew chain dead / MFA
 // re-login required) and env credentials are configured, re-login once
 // (rate-limited) and start again.
-async function startBridgeWithRecovery(token) {
+async function startBridgeWithRecovery(token: string): Promise<void> {
   try {
     await startBridge(token);
     return;
@@ -1160,7 +1252,7 @@ async function startBridgeWithRecovery(token) {
 }
 
 // --- serve mode -------------------------------------------------------------------
-async function serve(token) {
+async function serve(token: string): Promise<void> {
   log({ event: "config", ...configSummary(config) });
   for (const warning of config.warnings) {
     log({ event: "config-warning", warning });
@@ -1207,15 +1299,15 @@ async function serve(token) {
       }
       catch (e) {
         log({ event: "bridge-restart-failed",
-              error: String(e.message).slice(0, 300) });
+              error: String((e as Error).message).slice(0, 300) });
         await notify("bridge", "failure",
-          `bridge restart failed: ${String(e.message).slice(0, 200)}`);
+          `bridge restart failed: ${String((e as Error).message).slice(0, 200)}`);
       }
     }
   }, 30000);
   watchdog.unref?.();
 
-  const jobs = [];
+  const jobs: ScheduledJob[] = [];
   if (config.backupSchedule && config.backupSources.length) {
     jobs.push({ kind: "backup", cron: config.backupSchedule,
       run: () => runBackup(token, {
@@ -1248,27 +1340,30 @@ async function serve(token) {
     runBackup(token, {
       includeArchive: !config.archiveSchedule &&
         config.archiveSources.length > 0,
-    }).catch((e) => log({ event: "backup-error",
-                          error: String(e.message).slice(0, 300) }));
+    }).catch((e: unknown) => log({ event: "backup-error",
+                          error: String((e as Error).message).slice(0, 300) }));
   }
 
   while (!shuttingDown) {
     if (!jobs.length) { await sleep(60000); continue; }
     const now = new Date();
-    let soonest = null;
+    let soonest: ScheduledJob | null = null;
     for (const job of jobs) {
-      job.next = nextCronRun(job.cron, now, config.tz);
-      if (!soonest || job.next < soonest.next) soonest = job;
+      const next = nextCronRun(job.cron, now, config.tz);
+      job.next = next;
+      if (!soonest || next < (soonest.next as Date)) soonest = job;
     }
-    const waitMs = Math.min(soonest.next.getTime() - now.getTime(), 60000);
+    // jobs is non-empty here, so soonest and its next were just set.
+    const soonestJob = soonest as ScheduledJob & { next: Date };
+    const waitMs = Math.min(soonestJob.next.getTime() - now.getTime(), 60000);
     await sleep(Math.max(waitMs, 250));
     if (shuttingDown) break;
-    if (Date.now() >= soonest.next.getTime() - 250) {
-      log({ event: "scheduled-run", kind: soonest.kind });
-      try { await soonest.run(); }
+    if (Date.now() >= soonestJob.next.getTime() - 250) {
+      log({ event: "scheduled-run", kind: soonestJob.kind });
+      try { await soonestJob.run(); }
       catch (e) {
-        log({ event: "scheduled-run-error", kind: soonest.kind,
-              error: String(e.message).slice(0, 300) });
+        log({ event: "scheduled-run-error", kind: soonestJob.kind,
+              error: String((e as Error).message).slice(0, 300) });
       }
       // Avoid re-firing the same minute.
       await sleep(61000 - (Date.now() % 60000));
@@ -1278,8 +1373,8 @@ async function serve(token) {
   await stopBridge();
 }
 
-function selectBackupSources(args) {
-  const selectors = [];
+function selectBackupSources(args: string[]): Source[] {
+  const selectors: string[] = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--source") {
       if (!args[i + 1]) throw new Error("--source requires a value");
@@ -1302,7 +1397,7 @@ function selectBackupSources(args) {
 }
 
 // --- main ---------------------------------------------------------------------------
-async function main() {
+async function main(): Promise<number> {
   const [mode = "serve", ...args] = process.argv.slice(2);
   const dryRun = args.includes("--dry-run") || config.backupDryRun;
 
@@ -1321,9 +1416,9 @@ async function main() {
 
   ensureDirs();
   if (config.fetchAssets) {
-    const result = await ensureAssets({
+    const result = await ensureAssetsTyped({
       webDir: WEB_DIR, baseUrl: config.assetBaseUrl,
-      log: (msg) => log({ event: "asset-fetch", msg }),
+      log: (msg: string) => log({ event: "asset-fetch", msg }),
     });
     if (result.downloaded.length) {
       log({ event: "assets-fetched", files: result.downloaded });
@@ -1346,8 +1441,8 @@ async function main() {
         "NL_LOGIN_FORCE=1 overrides (not recommended).");
       return 3;
     }
-    const { runLogin } = await import("./login.mjs");
-    await runLogin();
+    const { runLogin } = await import("./login.js");
+    await (runLogin as unknown as RunLoginFn)();
     return 0;
   }
 
@@ -1364,7 +1459,7 @@ async function main() {
 
   if (mode === "status") {
     const healthy = await bridgeHealthy(token);
-    const last = {};
+    const last: Record<string, unknown> = {};
     for (const kind of ["backup", "archive", "check"]) {
       try {
         last[kind] = JSON.parse(fs.readFileSync(
@@ -1426,7 +1521,7 @@ async function main() {
   }
 }
 
-main().then((code) => process.exit(code ?? 0)).catch((e) => {
-  console.error(`error: ${String(e && e.message || e).slice(0, 1000)}`);
+main().then((code) => process.exit(code ?? 0)).catch((e: unknown) => {
+  console.error(`error: ${String((e as Error | null)?.message || e).slice(0, 1000)}`);
   process.exit(e instanceof ConfigError ? 2 : 1);
 });

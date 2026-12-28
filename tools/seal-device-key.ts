@@ -5,15 +5,16 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { sealDeviceKey, unsealDeviceKey } from "../client/lib/nlclient.mjs";
+import { sealDeviceKey, unsealDeviceKey } from "../client/lib/nlclient.js";
+import type { DeviceKeyFile, IdentityFile } from "../client/lib/nlclient.js";
 
 const configDir = process.env.NL_CONFIG_DIR ||
   path.join(os.homedir(), ".config", "nordlocker-backup");
 const identityFile = process.env.NL_IDENTITY_FILE || path.join(configDir, "identity.json");
 const deviceKeyFile = process.env.NL_DEVICE_KEY_FILE || path.join(configDir, "device-key.json");
 
-const ident = JSON.parse(fs.readFileSync(identityFile, "utf8"));
-const stored = JSON.parse(fs.readFileSync(deviceKeyFile, "utf8"));
+const ident = JSON.parse(fs.readFileSync(identityFile, "utf8")) as IdentityFile;
+const stored = JSON.parse(fs.readFileSync(deviceKeyFile, "utf8")) as DeviceKeyFile;
 if (stored.sealed_device_key && !stored.device_key_b64) {
   console.log("already sealed; nothing to do");
   process.exit(0);
@@ -27,7 +28,8 @@ const sealed = sealDeviceKey(deviceKey, Buffer.from(ident.public_key_b64, "base6
 const roundTrip = unsealDeviceKey(sealed,
   Buffer.from(ident.private_key_b64, "base64"),
   Buffer.from(ident.public_key_b64, "base64"));
-const h = (b) => createHash("sha256").update(b).digest("hex");
+const h = (b: Uint8Array): string =>
+  createHash("sha256").update(b).digest("hex");
 if (h(roundTrip) !== h(deviceKey)) {
   console.error("round-trip verification FAILED; not writing");
   process.exit(1);

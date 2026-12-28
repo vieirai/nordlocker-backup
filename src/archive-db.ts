@@ -3,13 +3,30 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-function segmentRegex(segment) {
+export type WalkFilePredicate = (filePath: string) => boolean;
+export type WalkSkipPath = (fullPath: string, isDirectory: boolean) => boolean;
+
+export interface WalkFilesOptions {
+  cap?: number;
+  skipPath?: WalkSkipPath | null;
+}
+
+export interface WalkFilesResult {
+  files: string[];
+  truncated: boolean;
+  unreadableDirs: number;
+}
+
+function segmentRegex(segment: string): RegExp {
   const escaped = segment.replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`^${escaped}$`);
 }
 
-function segmentsMatch(patternSegments, pathSegments) {
+function segmentsMatch(
+  patternSegments: string[],
+  pathSegments: string[],
+): boolean {
   if (patternSegments.length !== pathSegments.length) return false;
   return patternSegments.every((segment, i) =>
     segmentRegex(segment).test(pathSegments[i]));
@@ -20,7 +37,10 @@ function segmentsMatch(patternSegments, pathSegments) {
 // patterns (*.sock), and subtree patterns ending in /*. A subtree pattern
 // also matches its root directory so directory traversal can prune it
 // instead of walking a large excluded tree merely to skip every file.
-export function matchesArchiveExclude(memberPath, patterns) {
+export function matchesArchiveExclude(
+  memberPath: string,
+  patterns: readonly string[] | null | undefined,
+): boolean {
   const cleanPath = String(memberPath).replace(/^\/+|\/+$/g, "");
   if (!cleanPath) return false;
   const pathSegments = cleanPath.split("/");
@@ -28,7 +48,7 @@ export function matchesArchiveExclude(memberPath, patterns) {
     const pattern = String(rawPattern).trim().replace(/^\/+|\/+$/g, "");
     if (!pattern) continue;
     if (!pattern.includes("/")) {
-      if (segmentRegex(pattern).test(pathSegments.at(-1))) return true;
+      if (segmentRegex(pattern).test(pathSegments.at(-1) ?? "")) return true;
       continue;
     }
     const patternSegments = pattern.split("/");
@@ -51,14 +71,19 @@ export function matchesArchiveExclude(memberPath, patterns) {
 // of SQLite databases. Symlinks are not followed (cycle and
 // outside-the-source safety); unreadable directories are counted and
 // skipped rather than aborting discovery.
-export function walkFiles(root, predicate, { cap = 20000, skipPath = null } = {}) {
-  const files = [];
+export function walkFiles(
+  root: string,
+  predicate: WalkFilePredicate,
+  { cap = 20000, skipPath = null }: WalkFilesOptions = {},
+): WalkFilesResult {
+  const files: string[] = [];
   let truncated = false;
   let unreadableDirs = 0;
   const stack = [root];
   while (stack.length) {
     const dir = stack.pop();
-    let entries;
+    if (dir === undefined) continue;
+    let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -91,7 +116,9 @@ export function walkFiles(root, predicate, { cap = 20000, skipPath = null } = {}
 // quick_check merely cannot evaluate those objects. Treat only that
 // specific diagnostic as a warning. Any other quick_check result remains
 // a strict failure when ARCHIVE_SQLITE_STRICT is enabled.
-export function isBenignSqliteQuickCheck(output) {
+export function isBenignSqliteQuickCheck(
+  output: string | null | undefined,
+): boolean {
   return /unknown tokenizer:\s*collating|unknown collation sequence/i
     .test(String(output || ""));
 }
@@ -99,6 +126,6 @@ export function isBenignSqliteQuickCheck(output) {
 // Postgres dumps and the pre-archive hook describe the whole archive run,
 // not each source. Attach them to the first archive source only (appdata
 // in the normal appdata+flash layout), never duplicate them into flash.
-export function includeSharedDumpsForSource(index) {
+export function includeSharedDumpsForSource(index: number): boolean {
   return index === 0;
 }

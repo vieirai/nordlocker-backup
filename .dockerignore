@@ -16,3 +16,5 @@ assets/*.js
 assets/*.wasm
 __pycache__
 node_modules
+
+dist

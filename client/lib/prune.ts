@@ -19,8 +19,59 @@
 // testRoot itself is validated to live under /nordlocker-backup-test.
 // Default: no testRoot, configured roots only.
 
+export interface PruneRootOptions {
+  roots?: string | readonly string[] | null;
+  testRoot?: string | null;
+}
+
+export interface PruneScope {
+  root: string;
+  kind: string;
+  date: string;
+  path: string;
+  testRoot: string | null;
+}
+
+// One dated archive set as listed under a prune root (bridge listings).
+export interface DatedSet {
+  root: string;
+  date: string;
+  path: string;
+  isDir: boolean;
+}
+
+export interface PruneSelection<T extends DatedSet = DatedSet> {
+  keep: T[];
+  prune: T[];
+  ignored: T[];
+}
+
+// Minimal node shape planTreeDelete walks (NLClient's NodeInfo satisfies it).
+export interface PruneTreeNode {
+  name: string;
+  isDir: boolean;
+  size?: number | null;
+  mountedRoot?: unknown;
+}
+
+export interface TreeDeleteEntry<T extends PruneTreeNode = PruneTreeNode> {
+  path: string;
+  node: T;
+  isDir: boolean;
+  size: number;
+}
+
+export interface TreeDeletePlan<T extends PruneTreeNode = PruneTreeNode> {
+  entries: TreeDeleteEntry<T>[];
+  fileCount: number;
+  dirCount: number;
+  totalBytes: number;
+}
+
 export class PruneScopeError extends Error {
-  constructor(message) {
+  declare readonly code: "PRUNE_SCOPE";
+  declare readonly exitCode: 2;
+  constructor(message: string) {
     super(message);
     this.name = "PruneScopeError";
     this.code = "PRUNE_SCOPE";
@@ -32,7 +83,7 @@ const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
 // True only for a real calendar date in YYYY-MM-DD form (2026-02-30 is not).
-export function isValidDateName(name) {
+export function isValidDateName(name: unknown): boolean {
   const m = DATE_RE.exec(String(name || ""));
   if (!m) return false;
   const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
@@ -42,7 +93,7 @@ export function isValidDateName(name) {
     dt.getUTCDate() === d;
 }
 
-function cleanSegments(p, what) {
+function cleanSegments(p: unknown, what: string): string[] {
   if (typeof p !== "string" || !p.startsWith("/") ||
       /[\\\0-\x1f\x7f]/.test(p) || p.includes("//")) {
     throw new PruneScopeError(`${what}: malformed path: ${JSON.stringify(p)}`);
@@ -57,7 +108,7 @@ function cleanSegments(p, what) {
 
 // Validate/normalise one configured prune root, e.g. "/backups/appdata".
 // The vault root itself and the versioning tree can never be prune roots.
-export function validatePruneRoot(root) {
+export function validatePruneRoot(root: unknown): string {
   const segments = cleanSegments(root, "prune root");
   if (!segments.length) {
     throw new PruneScopeError("prune root must not be the vault root /");
@@ -72,7 +123,7 @@ export function validatePruneRoot(root) {
   return "/" + segments.join("/");
 }
 
-export function normalizePruneRoots(roots) {
+export function normalizePruneRoots(roots?: unknown): string[] {
   if (roots == null) return [];
   const list = Array.isArray(roots) ? roots
     : String(roots).split(",").map((s) => s.trim()).filter(Boolean);
@@ -81,7 +132,7 @@ export function normalizePruneRoots(roots) {
 
 // Validate/normalise a test-mode root. Must be
 // /nordlocker-backup-test/<seg>... with plain segments only.
-export function validateTestRoot(testRoot) {
+export function validateTestRoot(testRoot: unknown): string | null {
   if (testRoot == null || testRoot === "") return null;
   const segments = cleanSegments(testRoot, "prune test root");
   if (segments[0] !== "nordlocker-backup-test" || segments.length < 2) {
@@ -92,7 +143,7 @@ export function validateTestRoot(testRoot) {
 }
 
 // Effective roots with the test-mode shift applied.
-export function effectivePruneRoots({ roots = [], testRoot = null } = {}) {
+export function effectivePruneRoots({ roots = [], testRoot = null }: PruneRootOptions = {}): string[] {
   const root = validateTestRoot(testRoot);
   const base = normalizePruneRoots(roots);
   return root ? base.map((r) => root + r) : base;
@@ -104,7 +155,7 @@ export function effectivePruneRoots({ roots = [], testRoot = null } = {}) {
 // (with testRoot shifting every configured root under the test prefix).
 // Rejects: unconfigured trees, missing/invalid date, .. or . segments,
 // empty segments (//), backslashes, control characters, relative paths.
-export function assertPruneScope(p, { roots = [], testRoot = null } = {}) {
+export function assertPruneScope(p: unknown, { roots = [], testRoot = null }: PruneRootOptions = {}): PruneScope {
   const segments = cleanSegments(p, "prune scope");
   const path = "/" + segments.join("/");
   const effective = effectivePruneRoots({ roots, testRoot });
@@ -117,7 +168,8 @@ export function assertPruneScope(p, { roots = [], testRoot = null } = {}) {
     const rootSegs = root.split("/").filter(Boolean);
     if (rootSegs.every((s, i) => segments[i] === s) &&
         isValidDateName(segments[rootSegs.length])) {
-      return { root, kind: rootSegs.at(-1), date: segments[rootSegs.length],
+      return { root, kind: rootSegs.at(-1) as string,
+               date: segments[rootSegs.length] as string,
                path, testRoot: validateTestRoot(testRoot) };
     }
   }
@@ -126,19 +178,19 @@ export function assertPruneScope(p, { roots = [], testRoot = null } = {}) {
     `${effective.map((r) => `${r}/<YYYY-MM-DD>/`).join(", ")}: ${p}`);
 }
 
-export function isPruneScoped(p, opts = {}) {
+export function isPruneScoped(p: unknown, opts: PruneRootOptions = {}): boolean {
   try { assertPruneScope(p, opts); return true; } catch { return false; }
 }
 
-export function datedSetPath(root, date, { testRoot = null } = {}) {
-  const [effective] = effectivePruneRoots({ roots: [root], testRoot });
+export function datedSetPath(root: string, date: string, { testRoot = null }: { testRoot?: string | null } = {}): string {
+  const [effective] = effectivePruneRoots({ roots: [root], testRoot }) as [string];
   if (!isValidDateName(date)) {
     throw new PruneScopeError(`datedSetPath: bad date ${date}`);
   }
   return `${effective}/${date}`;
 }
-export function datedSetsParent(root, { testRoot = null } = {}) {
-  const [effective] = effectivePruneRoots({ roots: [root], testRoot });
+export function datedSetsParent(root: string, { testRoot = null }: { testRoot?: string | null } = {}): string {
+  const [effective] = effectivePruneRoots({ roots: [root], testRoot }) as [string];
   return effective;
 }
 
@@ -146,21 +198,25 @@ export function datedSetsParent(root, { testRoot = null } = {}) {
 // directories with a valid date name under a configured root are candidates;
 // anything else is `ignored` and never pruned. Per root, newest-first; first
 // keepLatest kept, rest pruned. keepLatest >= 1: latest set never pruned.
-export function selectPruneSets(sets, { keepLatest = 1, roots = null } = {}) {
+export function selectPruneSets<T extends DatedSet>(
+    sets: readonly T[],
+    { keepLatest = 1, roots = null }:
+      { keepLatest?: number; roots?: string | readonly string[] | null } = {},
+): PruneSelection<T> {
   if (!Number.isInteger(keepLatest) || keepLatest < 1 || keepLatest > 52) {
     throw new PruneScopeError(
       `keepLatest must be an integer 1..52, got ${keepLatest}`);
   }
   const allowed = roots == null ? null : new Set(normalizePruneRoots(roots));
-  const keep = [], prune = [], ignored = [];
-  const byRoot = new Map();
+  const keep: T[] = [], prune: T[] = [], ignored: T[] = [];
+  const byRoot = new Map<string, T[]>();
   for (const s of sets) {
     if (!s.root || (allowed && !allowed.has(s.root))) { ignored.push(s); continue; }
     if (!byRoot.has(s.root)) byRoot.set(s.root, []);
-    byRoot.get(s.root).push(s);
+    (byRoot.get(s.root) as T[]).push(s);
   }
   for (const group of byRoot.values()) {
-    const candidates = [];
+    const candidates: T[] = [];
     for (const s of group) {
       if (s.isDir && isValidDateName(s.date)) candidates.push(s);
       else ignored.push(s);
@@ -175,10 +231,13 @@ export function selectPruneSets(sets, { keepLatest = 1, roots = null } = {}) {
 // Collect a delete plan deepest-first. Folder-delete recursion in the core
 // is untested, so every node is deleted individually, children first.
 // Refuses oversized trees / mounted roots before anything is deleted.
-export async function planTreeDelete(rootPath, rootNode, listChildren,
-                                     { maxNodes = 100000 } = {}) {
-  const entries = [];
-  async function walk(node, path) {
+export async function planTreeDelete<T extends PruneTreeNode>(
+    rootPath: string, rootNode: T,
+    listChildren: (node: T) => Promise<readonly T[]>,
+    { maxNodes = 100000 }: { maxNodes?: number } = {},
+): Promise<TreeDeletePlan<T>> {
+  const entries: TreeDeleteEntry<T>[] = [];
+  async function walk(node: T, path: string): Promise<void> {
     if (node.mountedRoot) {
       throw new PruneScopeError(`prune: refusing mounted root at ${path}`);
     }

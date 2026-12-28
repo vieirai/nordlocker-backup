@@ -1,7 +1,7 @@
 // NordLocker headless client library over pinned NLCore WASM (web 5.11.9 /
 // NLCore 6.2.1). Copy-not-sync semantics. The ONLY delete operation is
 // softDeleteNode(), hard-scoped to dated appdata/flash sets (see
-// lib/prune.mjs, configured roots only); there is no hard-delete path.
+// lib/prune.ts, configured roots only); there is no hard-delete path.
 // Secrets are read from mode-600 files (or env paths) and never logged.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -9,16 +9,315 @@ import * as path from "node:path";
 import { createHash, createCipheriv, createDecipheriv, diffieHellman,
   generateKeyPairSync, createPrivateKey, createPublicKey, hkdfSync,
   randomBytes, timingSafeEqual } from "node:crypto";
-import { installBrowserEnv, WEB_DIR, NL_HOME_DIR, netLog } from "./browser_env.mjs";
-import { installWorkerShim } from "./worker_shim.mjs";
-import { assertPruneScope, planTreeDelete } from "./prune.mjs";
+import { installBrowserEnv, WEB_DIR, NL_HOME_DIR, netLog } from "./browser_env.js";
+import type { NetLogEntry } from "./browser_env.js";
+import { installWorkerShim } from "./worker_shim.js";
+import { assertPruneScope, planTreeDelete } from "./prune.js";
+import type { TreeDeleteEntry } from "./prune.js";
 
+// --- NLCore boundary ------------------------------------------------------
+// The proprietary NLCore WASM/glue is fetched at runtime (pinned, hash-
+// verified) and ships no types. This is the explicit surface this client
+// (and src/login.ts via loadCore) actually calls / reads; unknown is
+// confined to opaque handles and the vendor-module cast in loadCore().
+export type LogFn = (msg: string) => void;
+// Core progress callbacks report a 0..1 fraction.
+export type ProgressCallback = (progress: number) => void;
+
+export interface CoreUuid { low: bigint; high: bigint }
+export type UuidLike = { low: bigint | number | string;
+                         high: bigint | number | string };
+// Journal ids are uuid-shaped opaque handles, passed back to the core
+// exactly as received (root journal, mounted roots, node references).
+export type JournalId = CoreUuid;
+
+export interface CoreError {
+  message?: string;
+  code?: number;
+  [key: string]: unknown;
+}
+export interface CoreResult<T = unknown> { value?: T; error?: CoreError }
+export interface CoreResultHandle<T = unknown> {
+  result(): Promise<CoreResult<T>> | CoreResult<T>;
+}
+// Core calls variously return a result, a {result()} handle, a
+// {value: {result()}} wrapper, or a promise of any of those; unwrap()
+// normalises all of them to CoreResult<T>.
+export type CoreUnwrapInput<T> =
+  | CoreResult<T>
+  | CoreResultHandle<T>
+  | { value: CoreResultHandle<T> }
+  | Promise<CoreResult<T> | CoreResultHandle<T> |
+            { value: CoreResultHandle<T> }>;
+
+export interface CoreNodeReference {
+  journalId?: JournalId;
+  [key: string]: unknown;
+}
+export interface CoreMountedRoot {
+  journalId?: JournalId;
+  [key: string]: unknown;
+}
+// Raw node as returned by Journal.listNodes / addNode / updateNode.
+export interface CoreNode {
+  name: string;
+  nodeType: number; // 0=FILE 1=DIR
+  size?: number | bigint | null;
+  modTime?: number | bigint | null;
+  nodeId: CoreUuid;
+  reference: CoreNodeReference;
+  mountedRoot?: CoreMountedRoot | null;
+}
+export interface CoreSoftDeletedEntry {
+  node?: { name?: string; nodeType?: number;
+           size?: number | bigint | null;
+           nodeId?: CoreUuid | null } | null;
+  deletedAt?: number | bigint | null;
+  expiresAt?: number | bigint | null;
+}
+export interface CoreQuotaValue {
+  used?: number | bigint;
+  usedBytes?: number | bigint;
+  available?: number | bigint;
+  availableBytes?: number | bigint;
+}
+export interface CoreSessionParams {
+  identityId: CoreUuid;
+  persistentStoragePath: string;
+  environment: number;
+}
+export interface CoreUnlockValue {
+  userRootJournalId?: JournalId;
+  sharedRootJournalId?: JournalId | null;
+}
+export interface CoreRegisterDeviceValue {
+  deviceKey?: Uint8Array;
+}
+export interface CoreSessionObserver {
+  nodesUpdated(): void;
+  accessUpdated(): void;
+  unauthorized(): void;
+  backgroundError(e: CoreError | null | undefined): void;
+  invitationsUpdated(): void;
+}
+export interface CoreLoggerSink {
+  log(level: unknown, a?: unknown, b?: unknown, c?: unknown): void;
+}
+export interface CoreProgressListener {
+  onProgress(progress: number): void;
+}
+export interface CoreTransaction<T = unknown> {
+  result(): Promise<CoreResult<T>>;
+  attachProgressListener(listener: CoreProgressListener): void;
+  cancel(): void;
+}
+export interface CoreNodeDestination {
+  journalId: JournalId;
+  name: string;
+  parentId: CoreUuid;
+}
+export interface CoreAddNodeContent {
+  content: CallbackReader;
+  thumbnail: Promise<undefined>;
+}
+export interface CoreContentWriter {
+  write(chunk: Uint8Array): Promise<CoreResult<null>>;
+  close(): void;
+}
+
+export interface NLCore {
+  Logger: {
+    initialize(sink: CoreLoggerSink, level: number): void;
+  };
+  LoggerLevel?: { DEBUG?: number; INFO?: number };
+  Environment: { PRODUCTION: number };
+  ErrorCode?: { INTERNAL_ERROR: number };
+  DeletionType?: { SOFT: number; HARD?: number };
+  Utils: {
+    allocateSharedBuffer(n: number): CoreResult<Uint8Array>;
+  };
+  Session: {
+    setToken(token: string): void;
+    subscribe(observer: CoreSessionObserver): void;
+    deriveDeviceId(deviceKey: Uint8Array): CoreResult<CoreUuid>;
+    unlock(deviceKey: Uint8Array,
+           params: CoreSessionParams): CoreUnwrapInput<CoreUnlockValue>;
+    registerDevice(privateKey: Uint8Array,
+                   params: CoreSessionParams):
+      CoreUnwrapInput<CoreRegisterDeviceValue>;
+    getQuota(): CoreUnwrapInput<CoreQuotaValue>;
+    startObservingRemote(): CoreResultHandle<unknown> | undefined;
+  };
+  Journal: {
+    forceRefreshLocalState(): CoreUnwrapInput<unknown>;
+    listNodes(journalId: JournalId,
+              parentId: CoreUuid): CoreUnwrapInput<CoreNode[]>;
+    addNode(destination: CoreNodeDestination,
+            content: CoreAddNodeContent | undefined):
+      CoreTransaction<CoreNode>;
+    downloadContent(ref: CoreNodeReference | CoreMountedRoot,
+                    writer: CoreContentWriter): CoreTransaction<unknown>;
+    updateNode(reference: CoreNodeReference,
+               destination: CoreNodeDestination,
+               unused: undefined): CoreTransaction<CoreNode>;
+    updateMountedNode(reference: CoreNodeReference,
+                      mountedRoot: CoreMountedRoot,
+                      destination: CoreNodeDestination,
+                      unused: undefined): CoreTransaction<CoreNode>;
+    deleteNode(reference: CoreNodeReference,
+               type: number): CoreTransaction<unknown>;
+    listSoftDeletedNodes(): CoreUnwrapInput<CoreSoftDeletedEntry[]>;
+    softDeletedNodesStorageSize(): CoreUnwrapInput<number | bigint>;
+  };
+}
+// The vendor glue module's factory export.
+interface VendorModule {
+  N(options: { noInitialRun: boolean;
+               print: (s: unknown) => void;
+               printErr: (s: unknown) => void }): Promise<NLCore>;
+}
+
+// --- Client-facing shapes ---------------------------------------------------
+export interface NodeInfo {
+  name: string;
+  nodeType: number; // 0=FILE 1=DIR
+  isDir: boolean;
+  size: number | null;
+  modTime: number | null;
+  nodeId: CoreUuid;
+  nodeIdStr: string | null;
+  reference: CoreNodeReference;
+  mountedRoot: CoreMountedRoot | null;
+  journalId: JournalId | null;
+  raw: CoreNode;
+}
+export interface ResolvedPath {
+  node: NodeInfo | null;
+  journalId: JournalId;
+  parentId: CoreUuid;
+  missing?: string;
+}
+export interface Quota { used: number; available: number }
+export interface ReadStat { requested: number; at: number; filled: number }
+export type ReaderFill = (position: number, buf: Uint8Array, n: number) =>
+  Promise<number> | number;
+export interface UploadStats {
+  reads: ReadStat[];
+  progress: number[];
+  elapsedMs?: number;
+  cancelled?: boolean;
+}
+export interface DownloadStats {
+  chunks: number[];
+  progress: number[];
+  elapsedMs?: number;
+}
+export interface UploadOptions {
+  onProgress?: ProgressCallback;
+  stats?: UploadStats;
+  cancelAfterMs?: number;
+  cancelWhen?: (progress: number, reader: CallbackReader) => boolean;
+  parent?: { journalId: JournalId; parentId: CoreUuid };
+  refresh?: boolean;
+  skipExistingCheck?: boolean;
+  allowExisting?: boolean;
+  refreshAfter?: boolean;
+  timeoutMs?: number;
+}
+export interface UploadResult {
+  node: NodeInfo | null;
+  stats: UploadStats;
+  cancelled: boolean;
+  error?: CoreError;
+}
+export type DownloadSink = (chunk: Buffer) => unknown;
+export interface DownloadOptions {
+  stats?: DownloadStats;
+  onProgress?: ProgressCallback;
+  timeoutMs?: number;
+}
+export interface DownloadResult { bytes: number; stats: DownloadStats }
+export interface SoftDeletedEntry {
+  name: string | null;
+  isDir: boolean;
+  size: number | null;
+  nodeIdStr: string | null;
+  deletedAt: number | null;
+  expiresAt: number | null;
+}
+export interface SoftDeleteOptions {
+  dryRun?: boolean;
+  roots?: readonly string[];
+  testRoot?: string | null;
+  maxNodes?: number;
+  refresh?: boolean;
+  refreshAfter?: boolean;
+  onProgress?: (entry: TreeDeleteEntry<NodeInfo>,
+                deletedCount: number) => void;
+}
+export interface SoftDeleteSummary {
+  path: string;
+  root: string;
+  kind: string;
+  date: string;
+  dryRun: boolean;
+  entries: { path: string; isDir: boolean; size: number }[];
+  fileCount: number;
+  dirCount: number;
+  totalBytes: number;
+  deletedCount: number;
+}
+// softDeleteNode rethrows mid-tree failures with progress attached.
+export interface SoftDeleteError extends Error {
+  deletedSoFar?: number;
+  failedPath?: string;
+}
+export interface LoginStatus {
+  tokenExpiresAt: string;
+  renewExpiresAt: string | undefined;
+  deviceBound: boolean;
+  pinnedWebVersion: string;
+  home: string;
+}
+// Persisted state files (mode 600 in the config dir).
+export interface NordToken {
+  token: string;
+  renew_token: string;
+  expires_at: string;
+  renew_expires_at?: string;
+  device_id?: string | null;
+  user_uuid?: string;
+  [key: string]: unknown;
+}
+export interface IdentityFile {
+  current_uuid: string;
+  private_key_b64?: string;
+  public_key_b64?: string;
+  [key: string]: unknown;
+}
+export interface SealedDeviceKey {
+  v: number;
+  alg: string;
+  epk_b64: string;
+  salt_b64: string;
+  nonce_b64: string;
+  ct_b64: string;
+  tag_b64: string;
+}
+export interface DeviceKeyFile {
+  device_key_b64?: string;
+  sealed_device_key?: SealedDeviceKey;
+}
 export { netLog };
+export type { NetLogEntry };
 export const PINNED_WEB_VERSION = "5.11.9";
 const VENDOR_ASSET = "vendor.5.11.9-DuZl4MLa2kkrzd_6Mjsd.js";
 
 export class NLError extends Error {
-  constructor(message, exitCode = 1, code = null) {
+  declare readonly exitCode: number;
+  declare readonly code: number | string | null | undefined;
+  constructor(message: string, exitCode = 1,
+              code: number | string | null | undefined = null) {
     super(message); this.exitCode = exitCode; this.code = code;
   }
 }
@@ -33,21 +332,22 @@ const DEVICE_KEY_FILE = process.env.NL_DEVICE_KEY_FILE || path.join(CONFIG_DIR, 
 
 export const CONFIG_PATHS = { configDir: CONFIG_DIR, tokenFile: TOKEN_FILE,
   identityFile: IDENTITY_FILE, deviceKeyFile: DEVICE_KEY_FILE };
-const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
-export function writeJson600(p, obj) {
+const readJson = <T>(p: string): T =>
+  JSON.parse(fs.readFileSync(p, "utf8")) as T;
+export function writeJson600(p: string, obj: unknown): void {
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
   const fd = fs.openSync(p, "w", 0o600);
   try { fs.writeSync(fd, JSON.stringify(obj)); } finally { fs.closeSync(fd); }
   fs.chmodSync(p, 0o600);
 }
-export function uuidToObj(uuid) {
+export function uuidToObj(uuid: string): CoreUuid {
   const hex = uuid.replace(/-/g, "");
   const bytes = new Uint8Array(16);
   for (let i = 0; i < 16; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   const dv = new DataView(bytes.buffer);
   return { low: dv.getBigInt64(0, true), high: dv.getBigInt64(8, true) };
 }
-export function uuidObjToString(obj) {
+export function uuidObjToString(obj: UuidLike | null | undefined): string | null {
   if (!obj) return null;
   const bytes = new Uint8Array(16);
   const dv = new DataView(bytes.buffer);
@@ -56,7 +356,8 @@ export function uuidObjToString(obj) {
   const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number): Promise<void> =>
+  new Promise((r) => setTimeout(r, ms));
 
 // --- Device-key sealing -------------------------------------------------
 // Seal the 96-byte device key to the identity public key: Ed25519 ->
@@ -66,43 +367,45 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // stored alongside (it is only needed for device re-registration, and can
 // be re-derived from the Cloud password). See notes/client-build.md.
 const P25519 = (1n << 255n) - 19n;
-const modInv = (a, p) => {
+const modInv = (a: bigint, p: bigint): bigint => {
   let [old_r, r] = [((a % p) + p) % p, p]; let [old_s, s] = [1n, 0n];
   while (r) { const q = old_r / r;
     [old_r, r] = [r, old_r - q * r]; [old_s, s] = [s, old_s - q * s]; }
   return ((old_s % p) + p) % p;
 };
-const leToBig = (buf) => { let v = 0n;
+const leToBig = (buf: Uint8Array): bigint => { let v = 0n;
   for (let i = buf.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(buf[i]);
   return v; };
-const bigToLe = (v, len) => { const b = Buffer.alloc(len);
+const bigToLe = (v: bigint, len: number): Buffer => { const b = Buffer.alloc(len);
   for (let i = 0; i < len; i++) { b[i] = Number(v & 0xffn); v >>= 8n; } return b; };
-export function ed25519PubToX25519(pub32) {
+export function ed25519PubToX25519(pub32: Uint8Array): Buffer {
   const y = leToBig(pub32) & ((1n << 255n) - 1n);
   const u = ((1n + y) % P25519) * modInv(1n - y, P25519) % P25519;
   return bigToLe(u, 32);
 }
-export function ed25519SecretToX25519(secret64) {
+export function ed25519SecretToX25519(secret64: Uint8Array): Buffer {
   const seed = secret64.subarray(0, 32);
   const h = createHash("sha512").update(seed).digest();
   const k = Buffer.from(h.subarray(0, 32));
   k[0] &= 248; k[31] &= 127; k[31] |= 64;
   return k;
 }
-const x25519PubKeyObj = (raw32) => createPublicKey({ format: "jwk",
+const x25519PubKeyObj = (raw32: Uint8Array) => createPublicKey({ format: "jwk",
   key: { kty: "OKP", crv: "X25519", x: Buffer.from(raw32).toString("base64url") } });
-const x25519PrivKeyObj = (raw32, pubRaw32) => createPrivateKey({ format: "jwk",
+const x25519PrivKeyObj = (raw32: Uint8Array, pubRaw32: Uint8Array) =>
+  createPrivateKey({ format: "jwk",
   key: { kty: "OKP", crv: "X25519", d: Buffer.from(raw32).toString("base64url"),
          x: Buffer.from(pubRaw32).toString("base64url") } });
-function sealKeyFromShared(shared, salt) {
+function sealKeyFromShared(shared: Buffer, salt: Buffer): Buffer {
   return Buffer.from(hkdfSync("sha256", shared, salt,
     Buffer.from("nl-device-key-seal-v1"), 32));
 }
-export function sealDeviceKey(deviceKey, identityPub32) {
+export function sealDeviceKey(deviceKey: Uint8Array,
+                              identityPub32: Uint8Array): SealedDeviceKey {
   const recipPub = ed25519PubToX25519(identityPub32);
   const eph = generateKeyPairSync("x25519");
   const ephPubRaw = Buffer.from(
-    eph.publicKey.export({ format: "jwk" }).x, "base64url");
+    eph.publicKey.export({ format: "jwk" }).x as string, "base64url");
   const shared = diffieHellman({ privateKey: eph.privateKey,
     publicKey: x25519PubKeyObj(recipPub) });
   const salt = randomBytes(16), nonce = randomBytes(12);
@@ -113,7 +416,9 @@ export function sealDeviceKey(deviceKey, identityPub32) {
     nonce_b64: nonce.toString("base64"), ct_b64: ct.toString("base64"),
     tag_b64: cipher.getAuthTag().toString("base64") };
 }
-export function unsealDeviceKey(sealed, identitySecret64, identityPub32) {
+export function unsealDeviceKey(sealed: SealedDeviceKey,
+                                identitySecret64: Uint8Array,
+                                identityPub32: Uint8Array): Buffer {
   const privRaw = ed25519SecretToX25519(identitySecret64);
   const pubRaw = ed25519PubToX25519(identityPub32);
   const shared = diffieHellman({
@@ -126,8 +431,8 @@ export function unsealDeviceKey(sealed, identitySecret64, identityPub32) {
   return Buffer.concat([decipher.update(Buffer.from(sealed.ct_b64, "base64")),
     decipher.final()]);
 }
-export function loadDeviceKey(ident) {
-  const stored = readJson(DEVICE_KEY_FILE);
+export function loadDeviceKey(ident: IdentityFile): Uint8Array {
+  const stored = readJson<DeviceKeyFile>(DEVICE_KEY_FILE);
   if (stored.device_key_b64) {
     return new Uint8Array(Buffer.from(stored.device_key_b64, "base64"));
   }
@@ -142,26 +447,33 @@ export function loadDeviceKey(ident) {
   }
   throw new NLError("device-key file has neither raw nor sealed key", 3);
 }
-export const withTimeout = (p, ms, label) => {
-  let timer;
-  const timeout = new Promise((_, rej) => {
+export const withTimeout = <T>(p: Promise<T> | T, ms: number,
+                               label: string): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, rej) => {
     timer = setTimeout(() => rej(new NLError(`${label} timeout ${ms}ms`, 7)), ms);
     timer.unref?.();
   });
   return Promise.race([Promise.resolve(p), timeout])
     .finally(() => clearTimeout(timer));
 };
-async function unwrap(x, label, ms = 180000) {
-  let r = await withTimeout(x, ms, label);
-  if (r && typeof r.result === "function" && !("value" in r) && !("error" in r)) {
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  (typeof v === "object" && v !== null) || typeof v === "function";
+const hasResult = (v: unknown): v is CoreResultHandle<unknown> =>
+  isRecord(v) && typeof v.result === "function";
+async function unwrap<T>(x: CoreUnwrapInput<T>, label: string,
+                         ms = 180000): Promise<CoreResult<T>> {
+  let r: unknown = await withTimeout(x, ms, label);
+  if (hasResult(r) && !("value" in r) && !("error" in r)) {
     r = await withTimeout(r.result(), ms, label + ".result()");
   }
-  if (r && r.value && typeof r.value.result === "function") {
-    return await withTimeout(r.value.result(), ms, label + ".value.result()");
+  if (isRecord(r) && hasResult(r.value)) {
+    return await withTimeout(r.value.result(), ms,
+                             label + ".value.result()") as CoreResult<T>;
   }
-  return r;
+  return r as CoreResult<T>;
 }
-function throwOnError(r, label) {
+function throwOnError<T>(r: CoreResult<T>, label: string): CoreResult<T> {
   if (r && r.error) {
     const msg = String(r.error.message || "").slice(0, 300);
     let exit = 7;
@@ -175,7 +487,7 @@ function throwOnError(r, label) {
 }
 
 // Fail-closed canary: pinned assets must match MANIFEST.sha256 exactly.
-export function verifyPinnedAssets() {
+export function verifyPinnedAssets(): number {
   const manifestPath = path.join(WEB_DIR, "MANIFEST.sha256");
   if (!fs.existsSync(manifestPath)) {
     throw new NLError(`canary: manifest missing at ${manifestPath}`, 6);
@@ -195,10 +507,12 @@ export function verifyPinnedAssets() {
   return checked;
 }
 
-export async function renewToken(tok, deviceId) {
-  const body = { renew_token: tok.renew_token };
+export async function renewToken(tok: NordToken,
+                                 deviceId?: string | null): Promise<NordToken> {
+  const body: { renew_token: string; device_id?: string } =
+    { renew_token: tok.renew_token };
   if (deviceId) body.device_id = deviceId;
-  let lastStatus = null;
+  let lastStatus: number | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     const res = await fetch("https://api.nordlocker.com/v1/users/tokens/renew", {
       method: "POST",
@@ -216,34 +530,48 @@ export async function renewToken(tok, deviceId) {
     if (!res.ok) {
       throw new NLError(`token renewal failed HTTP ${res.status} — MFA re-login may be required`, 3);
     }
-    const data = await res.json();
+    const data = await res.json() as NordToken;
     writeJson600(TOKEN_FILE, data);
     return data;
   }
   throw new NLError(`token renewal rate-limited (HTTP ${lastStatus})`, 3);
 }
 
-class Result {
-  #inner;
-  constructor(inner) { this.#inner = inner; }
-  get value() { if ("value" in this.#inner) return this.#inner.value; }
-  get error() { if ("error" in this.#inner) return this.#inner.error; }
-  static fromValue(v) { return new Result({ value: v }); }
-  static fromError(e) { return new Result({ error: e }); }
+class Result<T> {
+  #inner: CoreResult<T>;
+  constructor(inner: CoreResult<T>) { this.#inner = inner; }
+  get value(): T | undefined {
+    if ("value" in this.#inner) return this.#inner.value;
+  }
+  get error(): CoreError | undefined {
+    if ("error" in this.#inner) return this.#inner.error;
+  }
+  static fromValue<T>(v: T): Result<T> { return new Result({ value: v }); }
+  static fromError(e: CoreError): Result<never> {
+    return new Result({ error: e });
+  }
 }
-class ProgressListener {
-  constructor(fn) { this.fn = fn; }
-  onProgress(p) { try { this.fn && this.fn(p); } catch {} }
+class ProgressListener implements CoreProgressListener {
+  declare fn: ProgressCallback | undefined;
+  constructor(fn?: ProgressCallback) { this.fn = fn; }
+  onProgress(p: number): void { try { this.fn && this.fn(p); } catch {} }
 }
 
 // Reader over a fill(position, buf) callback; tracks read sizes for stats.
 export class CallbackReader {
-  constructor(core, size, fill, stats) {
+  declare core: NLCore;
+  declare _size: number;
+  declare fill: ReaderFill;
+  declare position: number;
+  declare stats: { reads: ReadStat[] };
+  declare readBuffer: Uint8Array;
+  constructor(core: NLCore, size: number, fill: ReaderFill,
+              stats?: { reads: ReadStat[] }) {
     this.core = core; this._size = size; this.fill = fill;
     this.position = 0; this.stats = stats || { reads: [] };
     this.readBuffer = new Uint8Array();
   }
-  async read(n) {
+  async read(n: number): Promise<Result<Uint8Array>> {
     const at = this.position;
     try {
       const alloc = this.core.Utils.allocateSharedBuffer(n);
@@ -260,23 +588,24 @@ export class CallbackReader {
         code: this.core.ErrorCode ? this.core.ErrorCode.INTERNAL_ERROR : 0 });
     }
   }
-  size() { return BigInt(this._size); }
+  size(): bigint { return BigInt(this._size); }
 }
 
 // Load the pinned NLCore WASM (canary-verified) with browser shims.
 // Shared by NLClient.open() and the interactive login bootstrap.
-export async function loadCore({ log = () => {} } = {}) {
+export async function loadCore({ log = () => {} }:
+    { log?: LogFn } = {}): Promise<NLCore> {
   verifyPinnedAssets();
   installBrowserEnv({ worker: false });
   installWorkerShim();
-  const m = await import(path.join(WEB_DIR, "assets", VENDOR_ASSET));
+  const m = await import(path.join(WEB_DIR, "assets", VENDOR_ASSET)) as VendorModule;
   const core = await withTimeout(m.N({
     noInitialRun: true,
     print: (s) => log("[core] " + String(s).slice(0, 300)),
     printErr: (s) => log("[core-err] " + String(s).slice(0, 300)),
   }), 60000, "core init");
-  class LoggerSink {
-    log(level, a, b, c) {
+  class LoggerSink implements CoreLoggerSink {
+    log(level: unknown, a?: unknown, b?: unknown, c?: unknown): void {
       const msg = [a, b, c].filter((x) => x !== undefined).map((x) => String(x)).join(" | ");
       log(`[nlcore-log ${level}] ` + msg.slice(0, 500));
     }
@@ -291,29 +620,35 @@ export async function loadCore({ log = () => {} } = {}) {
 export { unwrap as unwrapCoreResult, throwOnError as throwOnCoreError };
 
 export class NLClient {
-  constructor(core, userRoot, sharedRoot, tok) {
+  declare core: NLCore;
+  declare userRoot: JournalId;
+  declare sharedRoot: JournalId | null | undefined;
+  declare tok: NordToken;
+  constructor(core: NLCore, userRoot: JournalId,
+              sharedRoot: JournalId | null | undefined, tok: NordToken) {
     this.core = core; this.userRoot = userRoot; this.sharedRoot = sharedRoot; this.tok = tok;
   }
 
-  static async open({ log = () => {}, observe = true } = {}) {
+  static async open({ log = () => {}, observe = true }:
+      { log?: LogFn; observe?: boolean } = {}): Promise<NLClient> {
     for (const f of [TOKEN_FILE, IDENTITY_FILE, DEVICE_KEY_FILE]) {
       if (!fs.existsSync(f)) throw new NLError(
         `missing state file ${path.basename(f)} in config dir — run the login command first`, 3);
     }
-    let tok = readJson(TOKEN_FILE);
-    const ident = readJson(IDENTITY_FILE);
+    let tok = readJson<NordToken>(TOKEN_FILE);
+    const ident = readJson<IdentityFile>(IDENTITY_FILE);
     const core = await loadCore({ log });
     if (new Date(tok.expires_at).getTime() < Date.now() + 60000) {
       log("access token expired/near expiry, renewing");
       tok = await renewToken(tok, tok.device_id || null);
     }
     core.Session.setToken(tok.token);
-    class SessionObserver {
-      nodesUpdated() {}
-      accessUpdated() {}
-      unauthorized() { log("[event] unauthorized"); }
-      backgroundError(e) { log(`[event] backgroundError ${e && e.code} ${String(e && e.message || "").slice(0, 200)}`); }
-      invitationsUpdated() {}
+    class SessionObserver implements CoreSessionObserver {
+      nodesUpdated(): void {}
+      accessUpdated(): void {}
+      unauthorized(): void { log("[event] unauthorized"); }
+      backgroundError(e: CoreError | null | undefined): void { log(`[event] backgroundError ${e && e.code} ${String(e && e.message || "").slice(0, 200)}`); }
+      invitationsUpdated(): void {}
     }
     try { core.Session.subscribe(new SessionObserver()); } catch {}
     const deviceKey = loadDeviceKey(ident);
@@ -323,7 +658,7 @@ export class NLClient {
       tok = await renewToken(tok, deviceId);
       core.Session.setToken(tok.token);
     }
-    const params = {
+    const params: CoreSessionParams = {
       identityId: uuidToObj(ident.current_uuid),
       persistentStoragePath: "/cache/nlcore",
       environment: core.Environment.PRODUCTION,
@@ -340,14 +675,18 @@ export class NLClient {
         if (so && typeof so.result === "function") {
           await withTimeout(so.result(), 60000, "startObservingRemote");
         }
-      } catch (e) { log("startObservingRemote failed: " + String(e && e.message).slice(0, 200)); }
+      } catch (e) {
+        const err = e as { message?: unknown } | null;
+        log("startObservingRemote failed: " +
+            String(err && err.message).slice(0, 200));
+      }
       await sleep(1000);
     }
     return client;
   }
 
   // For long-lived processes: renew access token before expiry.
-  async maybeRenew(log = () => {}) {
+  async maybeRenew(log: LogFn = () => {}): Promise<boolean> {
     if (new Date(this.tok.expires_at).getTime() > Date.now() + 3600000) return false;
     log("access token near expiry, renewing");
     this.tok = await renewToken(this.tok, this.tok.device_id || null);
@@ -355,26 +694,26 @@ export class NLClient {
     return true;
   }
 
-  async refresh() {
+  async refresh(): Promise<void> {
     const fr = await unwrap(this.core.Journal.forceRefreshLocalState(), "forceRefreshLocalState", 300000);
     throwOnError(fr, "forceRefreshLocalState");
   }
 
-  async quota() {
+  async quota(): Promise<Quota> {
     const q = throwOnError(await unwrap(this.core.Session.getQuota(), "getQuota", 60000), "getQuota");
-    const v = q.value || {};
+    const v: CoreQuotaValue = q.value || {};
     return { used: Number(v.used ?? v.usedBytes ?? 0),
              available: Number(v.available ?? v.availableBytes ?? 0) };
   }
 
-  async listNodes(journalId, parentId) {
+  async listNodes(journalId: JournalId, parentId: CoreUuid): Promise<NodeInfo[]> {
     const r = throwOnError(
       await unwrap(this.core.Journal.listNodes(journalId, parentId), "listNodes", 300000),
       "listNodes");
     return (r.value || []).map((n) => this.#nodeInfo(n));
   }
 
-  #nodeInfo(n) {
+  #nodeInfo(n: CoreNode): NodeInfo {
     return {
       name: n.name,
       nodeType: n.nodeType, // 0=FILE 1=DIR
@@ -393,10 +732,13 @@ export class NLClient {
 
   // Resolve a /-separated path from user root. Returns {node|null, journalId,
   // parentId} where journalId/parentId address the containing folder.
-  async resolvePath(p, { refresh = true } = {}) {
+  async resolvePath(p: string,
+                    { refresh = true }: { refresh?: boolean } = {}):
+      Promise<ResolvedPath> {
     if (refresh) await this.refresh();
     const parts = String(p || "/").split("/").filter(Boolean);
-    let journalId = this.userRoot, parentId = this.userRoot, node = null;
+    let journalId: JournalId = this.userRoot,
+        parentId: CoreUuid = this.userRoot, node: NodeInfo | null = null;
     for (let i = 0; i < parts.length; i++) {
       const nodes = await this.listNodes(journalId, parentId);
       node = nodes.find((n) => n.name === parts[i]) || null;
@@ -413,7 +755,7 @@ export class NLClient {
     return { node, journalId, parentId };
   }
 
-  async list(p = "/", opts = {}) {
+  async list(p = "/", opts: { refresh?: boolean } = {}): Promise<NodeInfo[]> {
     const { node, journalId, parentId } =
       await this.resolvePath(p, { refresh: opts.refresh !== false });
     if (node && !node.isDir) return [node];
@@ -422,7 +764,9 @@ export class NLClient {
     return this.listNodes(jid, pid);
   }
 
-  async mkdir(p, opts = {}) {
+  async mkdir(p: string,
+              opts: { refresh?: boolean; refreshAfter?: boolean } = {}):
+      Promise<NodeInfo> {
     const parts = String(p).split("/").filter(Boolean);
     if (!parts.length) throw new NLError("mkdir: empty path", 2);
     const parentPath = "/" + parts.slice(0, -1).join("/");
@@ -430,10 +774,11 @@ export class NLClient {
       await this.resolvePath(parentPath, { refresh: opts.refresh !== false });
     const jid = parent ? (parent.journalId || journalId) : journalId;
     const pid = parent ? parent.nodeId : parentId;
-    return this.mkdirIn(jid, pid, parts.at(-1), opts);
+    return this.mkdirIn(jid, pid, parts.at(-1) as string, opts);
   }
 
-  async mkdirIn(jid, pid, name, opts = {}) {
+  async mkdirIn(jid: JournalId, pid: CoreUuid, name: string,
+                opts: { refreshAfter?: boolean } = {}): Promise<NodeInfo> {
     const existing = (await this.listNodes(jid, pid)).find((n) => n.name === name);
     if (existing) {
       if (existing.isDir) return existing;
@@ -443,16 +788,17 @@ export class NLClient {
       { journalId: jid, name, parentId: pid }, undefined);
     const res = throwOnError(await withTimeout(tx.result(), 120000, "mkdir"), "mkdir");
     if (opts.refreshAfter !== false) await this.refresh();
-    return this.#nodeInfo(res.value);
+    return this.#nodeInfo(res.value as CoreNode);
   }
 
   // Upload via CallbackReader. opts: {onProgress, stats, cancelAfterMs,
   // cancelWhen(progress, reader)->bool}. Returns {node, stats, cancelled}.
-  async uploadReader(destPath, size, fill, opts = {}) {
+  async uploadReader(destPath: string, size: number, fill: ReaderFill,
+                     opts: UploadOptions = {}): Promise<UploadResult> {
     const parts = String(destPath).split("/").filter(Boolean);
     if (!parts.length) throw new NLError("upload: empty destination", 2);
     const parentPath = "/" + parts.slice(0, -1).join("/");
-    let jid, pid;
+    let jid: JournalId, pid: CoreUuid;
     if (opts.parent) { ({ journalId: jid, parentId: pid } = opts.parent); }
     else {
       const { node: parent, journalId, parentId } =
@@ -468,7 +814,7 @@ export class NLClient {
     const stats = opts.stats || { reads: [], progress: [] };
     const reader = new CallbackReader(this.core, size, fill, stats);
     const tx = this.core.Journal.addNode(
-      { journalId: jid, name: parts.at(-1), parentId: pid },
+      { journalId: jid, name: parts.at(-1) as string, parentId: pid },
       { content: reader, thumbnail: Promise.resolve(undefined) });
     let cancelled = false;
     try {
@@ -481,13 +827,13 @@ export class NLClient {
         }
       }));
     } catch {}
-    let cancelTimer = null;
+    let cancelTimer: ReturnType<typeof setTimeout> | null = null;
     if (opts.cancelAfterMs) {
       cancelTimer = setTimeout(() => { cancelled = true; try { tx.cancel(); } catch {} },
         opts.cancelAfterMs);
     }
     const t0 = Date.now();
-    let res;
+    let res: CoreResult<CoreNode>;
     try {
       res = await withTimeout(tx.result(), opts.timeoutMs || 3600000, "upload");
     } finally { if (cancelTimer) clearTimeout(cancelTimer); }
@@ -501,7 +847,8 @@ export class NLClient {
     return { node: res.value ? this.#nodeInfo(res.value) : null, stats, cancelled };
   }
 
-  async uploadFile(localPath, destPath, opts = {}) {
+  async uploadFile(localPath: string, destPath: string,
+                   opts: UploadOptions = {}): Promise<UploadResult> {
     const st = fs.statSync(localPath);
     const fd = fs.openSync(localPath, "r");
     try {
@@ -514,20 +861,23 @@ export class NLClient {
   }
 
   // Download to a sink callback(chunk)->void; returns {bytes, chunks, stats}.
-  async downloadToSink(p, sink, opts = {}) {
+  async downloadToSink(p: string, sink: DownloadSink,
+                       opts: DownloadOptions = {}): Promise<DownloadResult> {
     const { node } = await this.resolvePath(p);
     if (!node) throw new NLError(`download: not found ${p}`, 4);
     if (node.isDir) throw new NLError(`download: is a directory ${p}`, 2);
     return this.downloadNodeToSink(node, sink, opts);
   }
 
-  async downloadNodeToSink(node, sink, opts = {}) {
+  async downloadNodeToSink(node: NodeInfo, sink: DownloadSink,
+                           opts: DownloadOptions = {}):
+      Promise<DownloadResult> {
     const ref = node.mountedRoot || node.reference;
     const stats = opts.stats || { chunks: [], progress: [] };
     let total = 0;
     const core = this.core;
-    const writer = {
-      async write(chunk) {
+    const writer: CoreContentWriter = {
+      async write(chunk: Uint8Array) {
         try {
           const buf = Buffer.from(chunk);
           total += buf.length;
@@ -535,7 +885,8 @@ export class NLClient {
           await sink(buf);
           return { value: null };
         } catch (e) {
-          return { error: { message: String(e && e.message || e),
+          const err = e as { message?: unknown } | null;
+          return { error: { message: String(err && err.message || e),
             code: core.ErrorCode ? core.ErrorCode.INTERNAL_ERROR : 0 } };
         }
       },
@@ -555,14 +906,17 @@ export class NLClient {
     return { bytes: total, stats };
   }
 
-  async downloadFile(p, localPath, opts = {}) {
+  async downloadFile(p: string, localPath: string,
+                     opts: DownloadOptions = {}): Promise<DownloadResult> {
     const fd = fs.openSync(localPath, "w");
     try {
       return await this.downloadToSink(p, (buf) => fs.writeSync(fd, buf), opts);
     } finally { fs.closeSync(fd); }
   }
 
-  async rename(p, newName, opts = {}) {
+  async rename(p: string, newName: string,
+               opts: { refresh?: boolean; refreshAfter?: boolean } = {}):
+      Promise<NodeInfo | null> {
     if (!newName || newName.includes("/")) throw new NLError("rename: bad new name", 2);
     const { node, journalId, parentId } =
       await this.resolvePath(p, { refresh: opts.refresh !== false });
@@ -571,7 +925,10 @@ export class NLClient {
   }
 
   // Move/rename a resolved node to (destJournalId, destParentId, newName).
-  async moveNode(node, destJournalId, destParentId, newName, opts = {}) {
+  async moveNode(node: NodeInfo, destJournalId: JournalId,
+                 destParentId: CoreUuid, newName: string,
+                 opts: { refreshAfter?: boolean } = {}):
+      Promise<NodeInfo | null> {
     const destination = { name: newName, parentId: destParentId, journalId: destJournalId };
     const tx = node.mountedRoot
       ? this.core.Journal.updateMountedNode(node.reference, node.mountedRoot, destination, undefined)
@@ -584,7 +941,7 @@ export class NLClient {
   // --- scoped prune: soft delete only ------------------------------------
   // Trash introspection (read-only). Entries carry no node reference, so
   // callers cannot hard-delete or restore through this surface.
-  async listSoftDeleted() {
+  async listSoftDeleted(): Promise<SoftDeletedEntry[]> {
     const r = throwOnError(
       await unwrap(this.core.Journal.listSoftDeletedNodes(),
         "listSoftDeletedNodes", 120000),
@@ -599,7 +956,7 @@ export class NLClient {
     }));
   }
 
-  async trashSize() {
+  async trashSize(): Promise<number> {
     const r = throwOnError(
       await unwrap(this.core.Journal.softDeletedNodesStorageSize(),
         "softDeletedNodesStorageSize", 120000),
@@ -608,7 +965,7 @@ export class NLClient {
   }
 
   // Soft-delete a dated archive set (or a path inside one). The scope guard
-  // in lib/prune.mjs refuses everything outside
+  // in lib/prune.ts refuses everything outside
   // <configured prune root>/<YYYY-MM-DD>/... before any core call.
   // Folder-delete recursion in the core is untested, so the tree is walked
   // and every node deleted individually, deepest first (files, then
@@ -620,7 +977,9 @@ export class NLClient {
   //          fileCount, dirCount, totalBytes, deletedCount}.
   // On a mid-tree failure it stops and throws, with err.deletedSoFar set;
   // re-running is safe (already-deleted nodes are gone from listings).
-  async softDeleteNode(p, opts = {}) {
+  async softDeleteNode(p: string,
+                       opts: SoftDeleteOptions = {}):
+      Promise<SoftDeleteSummary> {
     const { root, kind, date, path } = assertPruneScope(p,
       { roots: opts.roots || [], testRoot: opts.testRoot });
     const { node, journalId } =
@@ -630,7 +989,7 @@ export class NLClient {
       const jid = dirNode.journalId || journalId;
       return this.listNodes(jid, dirNode.nodeId);
     }, { maxNodes: opts.maxNodes ?? 100000 });
-    const summary = {
+    const summary: SoftDeleteSummary = {
       path, root, kind, date, dryRun: !!opts.dryRun,
       entries: plan.entries.map(({ path: ep, isDir, size }) =>
         ({ path: ep, isDir, size })),
@@ -645,8 +1004,9 @@ export class NLClient {
         throwOnError(await withTimeout(tx.result(), 120000, "deleteNode"),
           "deleteNode");
       } catch (e) {
-        e.deletedSoFar = summary.deletedCount;
-        e.failedPath = entry.path;
+        const err = e as SoftDeleteError;
+        err.deletedSoFar = summary.deletedCount;
+        err.failedPath = entry.path;
         throw e;
       }
       summary.deletedCount++;
@@ -656,7 +1016,7 @@ export class NLClient {
     return summary;
   }
 
-  loginStatus() {
+  loginStatus(): LoginStatus {
     return {
       tokenExpiresAt: this.tok.expires_at,
       renewExpiresAt: this.tok.renew_expires_at,

@@ -11,11 +11,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Offline tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Typecheck and offline tests
         run: |
           node --version
-          node --test tests/*.offline.mjs
+          npm ci --no-audit --no-fund
           npm run check
+          npm test
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       # Build-only on PRs and branch pushes. Publishing happens only on
@@ -34,8 +39,10 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          # ref_name is "1/merge" on PRs (invalid tag); use the SHA there
+          # and on branch pushes, the version only on v* tags.
           tags: |
             vieirai/nordlocker-backup:latest
-            vieirai/nordlocker-backup:${{ github.ref_name }}
+            vieirai/nordlocker-backup:${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

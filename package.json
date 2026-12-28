@@ -6,10 +6,15 @@
   "name": "nordlocker-backup",
   "private": true,
   "scripts": {
-    "check": "for f in src/*.mjs client/*.mjs client/lib/*.mjs bridge/*.mjs tools/*.mjs tests/*.mjs; do node --check \"$f\" || exit 1; done; bash -n entrypoint.sh nordlocker-backup examples/*.sh; python3 -m py_compile tools/unlock-identity.py; echo syntax-ok",
-    "test": "node --test tests/*.offline.mjs",
-    "validate": "node src/supervisor.mjs validate"
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit && bash -n entrypoint.sh nordlocker-backup examples/*.sh && python3 -m py_compile tools/unlock-identity.py && echo check-ok",
+    "test": "tsc -p tsconfig.json && node --test dist/tests/*.offline.js",
+    "validate": "npm run build && node dist/src/supervisor.js validate"
   },
   "type": "module",
-  "version": "0.1.0"
+  "version": "0.1.0",
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
+  }
 }

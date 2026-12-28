@@ -21,8 +21,8 @@ if [ "$(id -u)" = "0" ]; then
     find /config -xdev \( ! -user "$PUID" -o ! -group "$PGID" \) \
       -exec chown "$PUID:$PGID" {} + 2>/dev/null || true
     exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups \
-      --inh-caps=-all node /app/src/supervisor.mjs "$@"
+      --inh-caps=-all node /app/dist/src/supervisor.js "$@"
   fi
 fi
 
-exec node /app/src/supervisor.mjs "$@"
+exec node /app/dist/src/supervisor.js "$@"

@@ -3,14 +3,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { loadConfig, parseSources, parseExtraArgs, parsePostgresDumps,
-  pruneRootsFor, ConfigError } from "../src/config.mjs";
-import { parseCron, cronMatches, nextCronRun } from "../src/cron.mjs";
+  pruneRootsFor, ConfigError } from "../src/config.js";
+import { parseCron, cronMatches, nextCronRun } from "../src/cron.js";
 
 test("defaults: container starts with no env set", () => {
   const c = loadConfig({});
   assert.equal(c.tz, "UTC");
-  assert.equal(c.backupSchedule.expr, "30 2 * * *");
-  assert.equal(c.archiveSchedule.expr, "30 4 * * 0");
+  assert.equal(c.backupSchedule!.expr, "30 2 * * *");
+  assert.equal(c.archiveSchedule!.expr, "30 4 * * 0");
   assert.equal(c.retentionKeep, 1);
   assert.equal(c.pruneEnabled, false);
   assert.equal(c.versioning, true);

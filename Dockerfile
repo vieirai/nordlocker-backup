@@ -12,6 +12,19 @@
 ARG RCLONE_VERSION=1.69.3
 FROM rclone/rclone:${RCLONE_VERSION} AS rclone
 
+# TypeScript build stage: devDependencies (typescript, @types/node) live
+# only here; the runtime image ships compiled JS in /app/dist and has no
+# node_modules at all (zero runtime dependencies).
+FROM node:22-bookworm-slim AS build
+WORKDIR /build
+COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
+RUN npm ci --no-audit --no-fund
+COPY src ./src
+COPY client ./client
+COPY bridge ./bridge
+COPY tools ./tools
+RUN npm run build
+
 FROM node:22-bookworm-slim
 
 # python3 + libsodium: identity unlock helper only (tools/unlock-identity.py)
@@ -27,10 +40,8 @@ COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
 
 WORKDIR /app
 COPY package.json ./
-COPY src ./src
-COPY client ./client
-COPY bridge ./bridge
-COPY tools ./tools
+COPY --from=build /build/dist ./dist
+COPY tools/unlock-identity.py ./tools/unlock-identity.py
 COPY assets/MANIFEST.sha256 ./assets/MANIFEST.sha256
 COPY entrypoint.sh /entrypoint.sh
 COPY nordlocker-backup /usr/local/bin/nordlocker-backup
@@ -40,7 +51,7 @@ RUN groupadd -o -g 1000 nlbackup \
  && mkdir -p /config /backup \
  && chown nlbackup:nlbackup /config \
  && chmod +x /entrypoint.sh /usr/local/bin/nordlocker-backup \
- && chmod +x /app/src/supervisor.mjs \
+ && chmod +x /app/dist/src/supervisor.js \
  && chmod -R a+rX /app
 
 ENV NODE_ENV=production \
@@ -55,7 +66,7 @@ VOLUME ["/config"]
 # purpose (publishing is still possible with -p, but never needed).
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
-  CMD ["node", "/app/src/healthcheck.mjs"]
+  CMD ["node", "/app/dist/src/healthcheck.js"]
 
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["serve"]
