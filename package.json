@@ -1,18 +1,18 @@
 {
+  "name": "nordlocker-backup",
+  "version": "0.1.0",
   "description": "Unofficial NordLocker backup container: NLCore WASM shim + WebDAV bridge + stock rclone, copy-not-sync, deletes disabled",
+  "private": true,
+  "type": "module",
   "engines": {
     "node": ">=22"
   },
-  "name": "nordlocker-backup",
-  "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc --noEmit && bash -n entrypoint.sh nordlocker-backup examples/*.sh && python3 -m py_compile tools/unlock-identity.py && echo check-ok",
     "test": "tsc -p tsconfig.json && node --test dist/tests/*.offline.js",
     "validate": "npm run build && node dist/src/supervisor.js validate"
   },
-  "type": "module",
-  "version": "0.1.0",
   "devDependencies": {
     "@types/node": "^22.20.8",
     "typescript": "^7.1.2"

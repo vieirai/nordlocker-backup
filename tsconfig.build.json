@@ -1,1 +1,6 @@
-{"exclude":["tests"],"extends":"./tsconfig.json"}
+{
+  "extends": "./tsconfig.json",
+  "exclude": [
+    "tests"
+  ]
+}
