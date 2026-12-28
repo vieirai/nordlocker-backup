@@ -1,0 +1,25 @@
+# State, secrets, fetched proprietary assets, logs — never commit these.
+config/
+state/
+*.token.json
+nordlocker-token.json
+identity.json
+device-key.json
+bridge-token.txt
+bridge-meta.json
+rclone.conf
+recheck-queue.txt
+last-*.json
+prune-manifests/
+opfs/
+web/
+assets/*.js
+assets/*.wasm
+!assets/MANIFEST.sha256
+logs/
+*.log
+staging/
+.env
+__pycache__/
+node_modules/
+.DS_Store

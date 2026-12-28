@@ -1,0 +1,77 @@
+# nordlocker-backup — single-container unofficial NordLocker backup.
+# Copy to your server, set NORDLOCKER_USERNAME/PASSWORD + volume paths +
+# BACKUP_SOURCES, then `docker compose up -d`. The container authenticates
+# itself on startup (like the NordVPN containers); no interactive login or
+# state seeding needed for the normal path. See README for MFA/Cloud-
+# password overrides and the *_SECRETFILE alternatives.
+# See README.md for the full walkthrough (incl. Unraid) and TESTING.md for
+# the dummy-folder smoke test to run before trusting it with real data.
+services:
+  nordlocker-backup:
+    image: vieirai/nordlocker-backup:latest
+    # To build locally instead of pulling:
+    # build: .
+    container_name: nordlocker-backup
+    restart: unless-stopped
+    environment:
+      # Nord Account credentials (username = account email). The container
+      # logs in itself on first start and re-logs-in (rate-limited) only
+      # if the 30-day renew chain dies. Prefer *_SECRETFILE variants if you can:
+      # env values are visible via `docker inspect`. See README security.
+      NORDLOCKER_USERNAME: "you@example.com"
+      NORDLOCKER_PASSWORD: "change-me"
+      # Optional overrides (only if they differ / MFA is on):
+      # NORDLOCKER_CLOUD_PASSWORD: ""   # default: same as account password
+      # NORDLOCKER_TOTP_SECRET: ""      # authenticator secret for MFA re-login
+      # User/group that owns /config (Unraid: 99/100; generic Linux: 1000)
+      PUID: "99"
+      PGID: "100"
+      # Schedules run in this timezone. Optional; default UTC.
+      TZ: "Europe/London"
+      # Semicolon-separated local:remote pairs. Local paths are the
+      # read-only mounts under /backup below; remote paths are folders
+      # inside your NordLocker vault.
+      BACKUP_SOURCES: "/backup/photos:unraid/photos;/backup/documents:unraid/documents"
+      # Cron: daily 02:30 (default). "none" disables the schedule.
+      BACKUP_SCHEDULE: "30 2 * * *"
+      BACKUP_ON_START: "false"
+      # Run rclone check --one-way after every backup copy.
+      VERIFY_AFTER_BACKUP: "false"
+      # Dated archive sets (tar.zst chunks + manifest). First-class use
+      # case: weekly appdata for ALL containers + Unraid flash config
+      # (/boot/config only, not the whole /boot device).
+      # Flash contains secrets (keys, config): mount read-only; the vault
+      # is end-to-end encrypted, but treat the set as sensitive.
+      ARCHIVE_SOURCES: "/backup/appdata:unraid/appdata;/backup/flash:unraid/flash"
+      # Weekly Sunday 04:30 (default). Inert without ARCHIVE_SOURCES.
+      ARCHIVE_SCHEDULE: "30 4 * * 0"
+      # Retention: keep latest 1 dated set (default). Prune (soft-delete
+      # of older sets) only happens when PRUNE_ENABLED=true as well.
+      ARCHIVE_RETENTION_KEEP: "1"
+      PRUNE_ENABLED: "false"
+      # Archive DB consistency: SQLite online .backup is on by default.
+      # Postgres dumps over the network (no docker.sock): put DB containers
+      # on a shared network with this container, password in a /config file.
+      # POSTGRES_DUMPS: "immich=immich-db:5432:immich:postgres@/config/secrets/immich-pg-password"
+      # ARCHIVE_EXCLUDES: "*/some-app/cache/*"   # extra tar excludes
+      # ARCHIVE_EXCLUDE_ARTWORK: "false"        # drop re-downloadable artwork
+      # Changed files: move old version to /.versions/<date>/... instead
+      # of failing the copy. Default true.
+      VERSIONING_ENABLED: "true"
+      RCLONE_TRANSFERS: "6"
+      RCLONE_CHECKERS: "16"
+      # Optional jail: expose only this vault folder to the bridge.
+      # REMOTE_ROOT: "unraid"
+      # Optional generic webhook (POST JSON on backup/archive/check).
+      # NOTIFY_WEBHOOK_URL: "https://example.invalid/hook"
+      NOTIFY_ON_FAILURE: "true"
+      NOTIFY_ON_SUCCESS: "false"
+    volumes:
+      # State/secrets/assets/logs. Back this up; never share it.
+      - /mnt/user/appdata/nordlocker-backup:/config
+      # Sources, read-only. Add one line per BACKUP_SOURCES local path.
+      - /mnt/user/photos:/backup/photos:ro
+      - /mnt/user/documents:/backup/documents:ro
+      - /mnt/cache/appdata:/backup/appdata:ro
+      - /boot/config:/backup/flash:ro
+    # No ports: the WebDAV bridge is container-internal (127.0.0.1) only.

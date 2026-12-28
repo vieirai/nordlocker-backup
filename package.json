@@ -1,0 +1,15 @@
+{
+  "description": "Unofficial NordLocker backup container: NLCore WASM shim + WebDAV bridge + stock rclone, copy-not-sync, deletes disabled",
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "nordlocker-backup",
+  "private": true,
+  "scripts": {
+    "check": "for f in src/*.mjs client/*.mjs client/lib/*.mjs bridge/*.mjs tools/*.mjs tests/*.mjs; do node --check \"$f\" || exit 1; done; bash -n entrypoint.sh nordlocker-backup examples/*.sh; python3 -m py_compile tools/unlock-identity.py; echo syntax-ok",
+    "test": "node --test tests/*.offline.mjs",
+    "validate": "node src/supervisor.mjs validate"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

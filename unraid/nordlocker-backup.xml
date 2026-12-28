@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>nordlocker-backup</Name>
+  <Repository>vieirai/nordlocker-backup:latest</Repository>
+  <Registry>https://hub.docker.com/r/vieirai/nordlocker-backup</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/vieirai/nordlocker-backup/issues</Support>
+  <Project>https://github.com/vieirai/nordlocker-backup</Project>
+  <Overview>Unofficial NordLocker backup: scheduled rclone copy (never sync, deletes disabled) plus dated appdata/flash archive sets with retention prune. Set NORDLOCKER_USERNAME/PASSWORD and BACKUP_SOURCES; the container authenticates itself on startup. Not affiliated with Nord. Read the README security section before use.</Overview>
+  <Category>Backup: Cloud: Tools:</Category>
+  <TemplateURL>https://raw.githubusercontent.com/vieirai/nordlocker-backup/main/unraid/nordlocker-backup.xml</TemplateURL>
+  <Requires>Read-only source mounts under /backup. No ports are published; the WebDAV bridge is container-internal only. Dummy-test with a test folder before real data (see TESTING.md).</Requires>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/nordlocker-backup" Mode="rw" Description="State, secrets, fetched Nord assets, logs. Back this up; never share it." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/nordlocker-backup</Config>
+  <Config Name="Photos (example source)" Target="/backup/photos" Default="/mnt/user/photos" Mode="ro" Description="Read-only backup source. Adjust to your shares; add more /backup/* paths as needed." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/photos</Config>
+  <Config Name="Documents (example source)" Target="/backup/documents" Default="/mnt/user/documents" Mode="ro" Description="Read-only backup source." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/documents</Config>
+  <Config Name="Appdata (archive source)" Target="/backup/appdata" Default="/mnt/cache/appdata" Mode="ro" Description="Read-only; archived weekly as dated sets. Adjust pool path as needed." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata</Config>
+  <Config Name="Flash config (archive source)" Target="/backup/flash" Default="/boot/config" Mode="ro" Description="Read-only Unraid flash config (/boot/config only, not whole /boot). Contains secrets; vault is end-to-end encrypted." Type="Path" Display="always" Required="true" Mask="false">/boot/config</Config>
+  <Config Name="NordLocker Username" Target="NORDLOCKER_USERNAME" Default="" Mode="" Description="Nord Account email. Container authenticates itself on startup." Type="Variable" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="NordLocker Password" Target="NORDLOCKER_PASSWORD" Default="" Mode="" Description="Nord Account password. Visible in template config/docker inspect; *_FILE variant is safer (see README)." Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="Cloud Password (optional)" Target="NORDLOCKER_CLOUD_PASSWORD" Default="" Mode="" Description="Vault unlock password if different from account password. Empty = same as account password." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="TOTP Secret (optional)" Target="NORDLOCKER_TOTP_SECRET" Default="" Mode="" Description="Authenticator secret for unattended MFA re-login. Storing it here defeats MFA separation; see README." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID owning /config (Unraid nobody = 99)." Type="Variable" Display="always" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID owning /config (Unraid users = 100)." Type="Variable" Display="always" Required="false" Mask="false">100</Config>
+  <Config Name="Timezone" Target="TZ" Default="Europe/London" Mode="" Description="Schedule timezone. Example value; change or clear for UTC." Type="Variable" Display="always" Required="false" Mask="false">Europe/London</Config>
+  <Config Name="Backup Sources" Target="BACKUP_SOURCES" Default="/backup/photos:unraid/photos" Mode="" Description="Semicolon-separated local:remote pairs, optional per-source excludes after a pipe (local:remote|pattern,pattern). Local = read-only mounts under /backup; remote = vault folder." Type="Variable" Display="always" Required="false" Mask="false">/backup/photos:unraid/photos</Config>
+  <Config Name="Backup Schedule" Target="BACKUP_SCHEDULE" Default="30 2 * * *" Mode="" Description="Cron for copy backups (default daily 02:30). 'none' disables." Type="Variable" Display="always" Required="false" Mask="false">30 2 * * *</Config>
+  <Config Name="Backup On Start" Target="BACKUP_ON_START" Default="false" Mode="" Description="Also run a backup when the container starts." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="Verify After Backup" Target="VERIFY_AFTER_BACKUP" Default="false" Mode="" Description="Run rclone check --one-way after every copy." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="Check Schedule" Target="CHECK_SCHEDULE" Default="" Mode="" Description="Optional separate check cron, e.g. 0 5 * * 0." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Archive Sources" Target="ARCHIVE_SOURCES" Default="/backup/appdata:unraid/appdata;/backup/flash:unraid/flash" Mode="" Description="Dated tar.zst archive sets (appdata for all containers + flash). Empty disables archives." Type="Variable" Display="always" Required="false" Mask="false">/backup/appdata:unraid/appdata;/backup/flash:unraid/flash</Config>
+  <Config Name="Archive Schedule" Target="ARCHIVE_SCHEDULE" Default="30 4 * * 0" Mode="" Description="Cron for archive sets (default Sunday 04:30). Inert without Archive Sources." Type="Variable" Display="always" Required="false" Mask="false">30 4 * * 0</Config>
+  <Config Name="Archive Retention Keep" Target="ARCHIVE_RETENTION_KEEP" Default="1" Mode="" Description="Dated sets kept live per archive source. Alone this deletes nothing." Type="Variable" Display="always" Required="false" Mask="false">1</Config>
+  <Config Name="Prune Enabled" Target="PRUNE_ENABLED" Default="false" Mode="" Description="Soft-delete dated sets beyond retention (30-day trash counts against quota)." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="Versioning Enabled" Target="VERSIONING_ENABLED" Default="true" Mode="" Description="Changed files: old version moves to /.versions/&lt;date&gt;/ instead of failing the copy." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="Remote Root" Target="REMOTE_ROOT" Default="" Mode="" Description="Optional jail: expose only this vault folder, e.g. unraid." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Rclone Transfers" Target="RCLONE_TRANSFERS" Default="6" Mode="" Description="Parallel file transfers." Type="Variable" Display="always" Required="false" Mask="false">6</Config>
+  <Config Name="Rclone Checkers" Target="RCLONE_CHECKERS" Default="16" Mode="" Description="Parallel checkers." Type="Variable" Display="always" Required="false" Mask="false">16</Config>
+  <Config Name="Rclone Extra Args" Target="RCLONE_EXTRA_ARGS" Default="" Mode="" Description="Extra rclone args, e.g. --exclude thumbs/**. Delete/sync flags are refused." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Bridge Concurrency" Target="BRIDGE_MAX_CONCURRENT" Default="16" Mode="" Description="Max concurrent bridge transfers." Type="Variable" Display="always" Required="false" Mask="false">16</Config>
+  <Config Name="NLCore Threads" Target="NL_THREADS" Default="4" Mode="" Description="NLCore worker threads." Type="Variable" Display="always" Required="false" Mask="false">4</Config>
+  <Config Name="Archive Excludes" Target="ARCHIVE_EXCLUDES" Default="" Mode="" Description="Extra tar exclude patterns, comma/semicolon separated." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Archive Default Excludes" Target="ARCHIVE_DEFAULT_EXCLUDES" Default="true" Mode="" Description="Exclude caches/logs/sockets/pids/tmp by default." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="Archive Exclude Artwork" Target="ARCHIVE_EXCLUDE_ARTWORK" Default="false" Mode="" Description="Drop re-downloadable artwork/metadata trees from archives." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="Archive SQLite Backup" Target="ARCHIVE_SQLITE_BACKUP" Default="true" Mode="" Description="Online .backup for SQLite DBs in archive sources; live files excluded." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="Archive SQLite Strict" Target="ARCHIVE_SQLITE_STRICT" Default="true" Mode="" Description="Abort archive on SQLite dump/check failure (known Plex collation tokenizer diagnostic warns only)." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="Postgres Dumps" Target="POSTGRES_DUMPS" Default="" Mode="" Description="name=host:port:db:user@/config/secrets/pw entries, semicolon-separated. No docker.sock needed. Dumps attach to first archive source only." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Postgres Dump Globals" Target="POSTGRES_DUMP_GLOBALS" Default="false" Mode="" Description="Also pg_dumpall --globals-only (needs superuser; failure warns)." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="Notify Webhook URL" Target="NOTIFY_WEBHOOK_URL" Default="" Mode="" Description="POST JSON on backup/archive/check results." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Notify On Failure" Target="NOTIFY_ON_FAILURE" Default="true" Mode="" Description="Webhook on failure." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="Notify On Success" Target="NOTIFY_ON_SUCCESS" Default="false" Mode="" Description="Webhook on success." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+</Container>
