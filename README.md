@@ -459,9 +459,16 @@ fallback, not the normal path.
 
 ## Development / publishing
 
+TypeScript (strict), compiled with `tsc` to `dist/`; zero runtime
+dependencies (`typescript`/`@types/node` are devDependencies only, and the
+Docker build is multi-stage so the image ships compiled JS with no
+`node_modules`).
+
 ```bash
-npm test          # offline tests (config, cron, prune, versioning, assets, unlock)
-npm run check     # syntax-check everything
+npm ci            # devDependencies (typescript, @types/node)
+npm run build     # tsc -> dist/
+npm test          # build + offline tests (config, cron, prune, versioning, assets, unlock)
+npm run check     # tsc --noEmit + shell/python syntax checks
 docker build -t vieirai/nordlocker-backup:dev .
 docker buildx build --platform linux/amd64,linux/arm64 \
   -t vieirai/nordlocker-backup:latest -t vieirai/nordlocker-backup:v0.1.0 .

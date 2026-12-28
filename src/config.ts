@@ -2,20 +2,186 @@
 // Pure parsing/validation (no I/O) so it is unit-testable offline.
 // See README.md / .env.example for the documented variable list.
 import * as fs from "node:fs";
-import { parseCron } from "./cron.mjs";
+import { parseCron, type CronSchedule } from "./cron.js";
 
-export class ConfigError extends Error {
-  constructor(message) { super(message); this.name = "ConfigError"; }
+export type { CronSchedule };
+
+export type ConfigEnv = Readonly<Record<string, string | undefined>>;
+
+export interface SourceConfig {
+  local: string;
+  remote: string;
+  excludes: string[];
 }
 
-export function parseBool(value, fallback = false) {
+export type BackupSource = SourceConfig;
+export type ArchiveSource = SourceConfig;
+
+export interface ParseSourcesOptions {
+  label?: string;
+  allowNonBackup?: boolean;
+}
+
+export interface PostgresDumpConfig {
+  name: string;
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  passwordFile: string | null;
+}
+
+export type PostgresDump = PostgresDumpConfig;
+
+export interface CredentialsConfig {
+  username: string;
+  password: string;
+  cloudPassword: string;
+  totpSecret: string | null;
+}
+
+export type Credentials = CredentialsConfig;
+
+export type NotifyEvent = "failure" | "success";
+
+export interface ScheduleConfig {
+  backupSchedule: CronSchedule | null;
+  archiveSchedule: CronSchedule | null;
+  checkSchedule: CronSchedule | null;
+  backupOnStart: boolean;
+  backupCheck: boolean;
+  backupDryRun: boolean;
+}
+
+export interface ArchiveConfig {
+  archiveSources: SourceConfig[];
+  pruneEnabled: boolean;
+  retentionKeep: number;
+  archiveChunkSize: number;
+  archiveExcludes: string[];
+  archiveDefaultExcludes: boolean;
+  archiveExcludeArtwork: boolean;
+  archiveSqliteBackup: boolean;
+  archiveSqliteStrict: boolean;
+  preArchiveHook: string | null;
+  archiveStagingDir: string;
+}
+
+export interface PostgresConfig {
+  postgresDumps: PostgresDumpConfig[];
+  postgresDumpGlobals: boolean;
+  postgresPassword: string | null;
+}
+
+export interface RcloneConfig {
+  rcloneTransfers: number;
+  rcloneCheckers: number;
+  rcloneRetries: number;
+  rcloneExtraArgs: string[];
+}
+
+export interface BridgeConfig {
+  bridgeToken: string | null;
+  bridgeMaxConcurrent: number;
+  nlThreads: number;
+}
+
+export interface NotificationConfig {
+  notifyWebhookUrl: string | null;
+  notifyWebhookAuth: string | null;
+  notifyOn: NotifyEvent[];
+  notifyOnFailure: boolean;
+  notifyOnSuccess: boolean;
+}
+
+export interface AssetConfig {
+  fetchAssets: boolean;
+  assetBaseUrl: string;
+}
+
+export interface Config extends ScheduleConfig, ArchiveConfig,
+  PostgresConfig, RcloneConfig, BridgeConfig, NotificationConfig,
+  AssetConfig {
+  warnings: string[];
+  tz: string;
+  backupSources: SourceConfig[];
+  remoteRoot: string;
+  versioning: boolean;
+  credentials: CredentialsConfig | null;
+  stallTimeoutSec: number;
+  stallRetries: number;
+  allowNonBackup: boolean;
+}
+
+export type NordLockerConfig = Config;
+
+export interface PostgresDumpSummary {
+  name: string;
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  passwordFile: "(set)" | null;
+}
+
+export interface CredentialsSummary {
+  username: "(set)";
+  password: "(set)";
+  cloudPassword: string;
+  totpSecret: "(set)" | null;
+}
+
+export interface NotifySummary {
+  webhook: "(set)";
+  on: NotifyEvent[];
+}
+
+export interface ConfigSummary {
+  tz: string;
+  backupSources: SourceConfig[];
+  archiveSources: SourceConfig[];
+  backupSchedule: string | null;
+  archiveSchedule: string | null;
+  checkSchedule: string | null;
+  backupOnStart: boolean;
+  backupCheck: boolean;
+  remoteRoot: string;
+  versioning: boolean;
+  pruneEnabled: boolean;
+  retentionKeep: number;
+  pruneRoots: string[];
+  rcloneTransfers: number;
+  rcloneCheckers: number;
+  archiveExcludes: string[];
+  archiveDefaultExcludes: boolean;
+  archiveExcludeArtwork: boolean;
+  archiveSqliteBackup: boolean;
+  archiveSqliteStrict: boolean;
+  postgresDumpGlobals: boolean;
+  postgresDumps: PostgresDumpSummary[];
+  preArchiveHook: string | null;
+  credentials: CredentialsSummary | null;
+  notify: NotifySummary | null;
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) { super(message); this.name = "ConfigError"; }
+}
+
+export function parseBool(value: string | undefined, fallback = false): boolean {
   if (value === undefined || value === "") return fallback;
   if (/^(1|true|yes|on)$/i.test(String(value).trim())) return true;
   if (/^(0|false|no|off)$/i.test(String(value).trim())) return false;
   throw new ConfigError(`expected a boolean (1/0, true/false), got: ${value}`);
 }
 
-export function parseIntRange(value, fallback, min, max, label) {
+export function parseIntRange(
+  value: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  label: string,
+): number {
   if (value === undefined || value === "") return fallback;
   const n = Number(value);
   if (!Number.isInteger(n) || n < min || n > max) {
@@ -25,11 +191,12 @@ export function parseIntRange(value, fallback, min, max, label) {
 }
 
 // "1GiB", "512MiB", "2G", "1048576" -> bytes.
-export function parseSize(value, fallback) {
+export function parseSize(value: string | undefined, fallback: number): number {
   if (value === undefined || value === "") return fallback;
   const m = String(value).trim().match(/^(\d+(?:\.\d+)?)\s*([KMGT]i?B?)?$/i);
   if (!m) throw new ConfigError(`invalid size: ${value}`);
-  const mult = { "": 1, K: 1e3, M: 1e6, G: 1e9, T: 1e12,
+  const mult: Record<string, number> = {
+    "": 1, K: 1e3, M: 1e6, G: 1e9, T: 1e12,
     KI: 1024, MI: 1024 ** 2, GI: 1024 ** 3, TI: 1024 ** 4,
     KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12,
     KIB: 1024, MIB: 1024 ** 2, GIB: 1024 ** 3, TIB: 1024 ** 4 };
@@ -40,7 +207,10 @@ export function parseSize(value, fallback) {
 
 // Validate a vault-relative remote path ("unraid/photos"). Returns the
 // normalised path without leading/trailing slashes.
-export function parseRemotePath(value, label = "remote path") {
+export function parseRemotePath(
+  value: string | null | undefined,
+  label = "remote path",
+): string {
   let p = String(value || "").trim();
   p = p.replace(/^nordlocker:/, "").replace(/^\/+/, "").replace(/\/+$/, "");
   if (!p) throw new ConfigError(`${label} must not be empty`);
@@ -62,11 +232,13 @@ export function parseRemotePath(value, label = "remote path") {
 // "/backup/immich-upload:unraid/immich-upload|encoded-video/**,thumbs/**".
 // Per-source excludes matter when only one source has regenerable trees;
 // a global RCLONE_EXTRA_ARGS exclude would silently change every source.
-export function parseSources(value, { label = "BACKUP_SOURCES",
-                                       allowNonBackup = false } = {}) {
+export function parseSources(
+  value: string | null | undefined,
+  { label = "BACKUP_SOURCES", allowNonBackup = false }: ParseSourcesOptions = {},
+): SourceConfig[] {
   if (!value || !String(value).trim()) return [];
-  const out = [];
-  const seenRemote = new Set();
+  const out: SourceConfig[] = [];
+  const seenRemote = new Set<string>();
   for (const pair of String(value).split(";").map((s) => s.trim()).filter(Boolean)) {
     const pipeParts = pair.split("|");
     if (pipeParts.length > 2) {
@@ -111,9 +283,10 @@ export function parseSources(value, { label = "BACKUP_SOURCES",
 }
 
 // Split RCLONE_EXTRA_ARGS shell-style (single/double quotes honoured).
-export function splitArgs(value) {
-  const args = [];
-  let cur = "", quote = null;
+export function splitArgs(value: string | null | undefined): string[] {
+  const args: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
   for (const ch of String(value || "")) {
     if (quote) {
       if (ch === quote) quote = null;
@@ -133,7 +306,7 @@ export function splitArgs(value) {
 // refuses DELETE, but defence in depth starts at argument parsing.
 const BLOCKED_ARG_RE =
   /^--(delete|sync|purge|move|copyto|moveto|config|rc|password|ask-password|backup-dir|track-renames|check-first|immutable|max-delete|min-age.*delete)/;
-export function parseExtraArgs(value) {
+export function parseExtraArgs(value: string | null | undefined): string[] {
   const args = splitArgs(value);
   for (const arg of args) {
     if (BLOCKED_ARG_RE.test(arg)) {
@@ -157,9 +330,11 @@ export function parseExtraArgs(value) {
 // over the network with pg_dump -Fc and included in the archive set.
 // Put the database containers on a shared Docker network with this
 // container so hostnames resolve.
-export function parsePostgresDumps(value) {
+export function parsePostgresDumps(
+  value: string | null | undefined,
+): PostgresDumpConfig[] {
   if (!value || !String(value).trim()) return [];
-  const out = [];
+  const out: PostgresDumpConfig[] = [];
   for (const entry of String(value).split(";").map((s) => s.trim()).filter(Boolean)) {
     const eq = entry.indexOf("=");
     if (eq < 1) {
@@ -168,7 +343,7 @@ export function parsePostgresDumps(value) {
     }
     const name = entry.slice(0, eq).trim();
     let rest = entry.slice(eq + 1).trim();
-    let passwordFile = null;
+    let passwordFile: string | null = null;
     const at = rest.lastIndexOf("@");
     if (at > 0) {
       passwordFile = rest.slice(at + 1).trim();
@@ -197,7 +372,7 @@ export function parsePostgresDumps(value) {
 // Default archive exclusions: regenerable/ephemeral only. Member names in
 // the tar are <source-basename>/..., and GNU tar exclude wildcards match
 // across directories, so these apply at any depth.
-export const DEFAULT_ARCHIVE_EXCLUDES = [
+export const DEFAULT_ARCHIVE_EXCLUDES: readonly string[] = [
   "*.sock", "*.pid", "*.log", "*.tmp",
   "*/.cache/*", "*/cache/*", "*/Cache/*", "*/logs/*", "*/Logs/*",
   // This container's own staging/OPFS cache if its /config lives inside
@@ -206,7 +381,7 @@ export const DEFAULT_ARCHIVE_EXCLUDES = [
 ];
 // Opt-in (ARCHIVE_EXCLUDE_ARTWORK=1): re-downloadable artwork/metadata
 // trees that dominate appdata archive size for media servers.
-export const ARTWORK_ARCHIVE_EXCLUDES = [
+export const ARTWORK_ARCHIVE_EXCLUDES: readonly string[] = [
   "*/MediaCover/*", "*/Metadata/*", "*/Media/*",
   "*/artwork/*", "*/thumbs/*", "*/encoded-video/*",
 ];
@@ -215,31 +390,43 @@ export const ARTWORK_ARCHIVE_EXCLUDES = [
 // NAME_SECRETFILE is primary, NAME_FILE accepted as an alias. File
 // contents: value with one trailing newline stripped. Never logged;
 // summaries show only "(set)".
-export function resolveSecret(env, name) {
+export function resolveSecret(env: ConfigEnv, name: string): string | null {
   const file = env[`${name}_SECRETFILE`] || env[`${name}_FILE`];
   if (file) {
-    let value;
+    let value: string;
     try { value = fs.readFileSync(file, "utf8"); }
     catch (e) {
-      throw new ConfigError(`${name}_SECRETFILE cannot be read (${file}): ${e.code || e.message}`);
+      const detail = e instanceof Error && "code" in e &&
+          typeof e.code === "string" && e.code
+        ? e.code
+        : e instanceof Error ? e.message : String(e);
+      throw new ConfigError(
+        `${name}_SECRETFILE cannot be read (${file}): ${detail}`);
     }
     return value.replace(/\r?\n$/, "");
   }
   return env[name] || null;
 }
 
-export function loadConfig(env = process.env) {
+export function loadConfig(env: ConfigEnv = process.env): Config {
   const allowNonBackup = parseBool(env.ALLOW_NON_BACKUP_SOURCES, false);
   const backupSources = parseSources(env.BACKUP_SOURCES,
     { label: "BACKUP_SOURCES", allowNonBackup });
   const archiveSources = parseSources(env.ARCHIVE_SOURCES,
     { label: "ARCHIVE_SOURCES", allowNonBackup });
 
-  const schedule = (value, fallback, label) => {
+  const schedule = (
+    value: string | undefined,
+    fallback: string,
+    label: string,
+  ): CronSchedule | null => {
     const expr = (value === undefined || value === "") ? fallback : value.trim();
     if (!expr) return null;
     try { return parseCron(expr); }
-    catch (e) { throw new ConfigError(`${label}: ${e.message}`); }
+    catch (e) {
+      throw new ConfigError(
+        `${label}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   const tz = env.TZ || "UTC";
@@ -261,15 +448,15 @@ export function loadConfig(env = process.env) {
     notifyOnFailure = parts.includes("failure");
     notifyOnSuccess = parts.includes("success");
   }
-  const notifyOn = [
-    ...(notifyOnFailure ? ["failure"] : []),
-    ...(notifyOnSuccess ? ["success"] : []),
+  const notifyOn: NotifyEvent[] = [
+    ...(notifyOnFailure ? ["failure" as const] : []),
+    ...(notifyOnSuccess ? ["success" as const] : []),
   ];
 
   const remoteRoot = env.REMOTE_ROOT
     ? parseRemotePath(env.REMOTE_ROOT, "REMOTE_ROOT") : "";
 
-  const warnings = [];
+  const warnings: string[] = [];
   if (env.NORDLOCKER_RECOVERY_KEY || env.NORDLOCKER_RECOVERY_KEY_FILE) {
     warnings.push("NORDLOCKER_RECOVERY_KEY is set but is NEVER accepted " +
       "or stored by this tool; remove it from the environment");
@@ -290,8 +477,10 @@ export function loadConfig(env = process.env) {
     warnings.push("NORDLOCKER_USERNAME and NORDLOCKER_PASSWORD must be " +
       "set together for env login; ignoring incomplete credentials");
   }
-  const credentials = (username && password)
-    ? { username, password, cloudPassword, totpSecret } : null;
+  const credentials: CredentialsConfig | null = (username && password)
+    ? { username, password, cloudPassword: cloudPassword ?? password,
+        totpSecret }
+    : null;
   const pruneEnabled = parseBool(env.PRUNE_ENABLED, false);
   // Retention defaults to keep-latest-1, but that alone deletes nothing:
   // prune additionally requires PRUNE_ENABLED=1 and ARCHIVE_SOURCES.
@@ -385,14 +574,17 @@ export function loadConfig(env = process.env) {
 
 // Absolute vault prune roots for the archive bases (jail prefix included).
 // Empty when retention is off, which disables the bridge prune endpoint.
-export function pruneRootsFor(config) {
+export function pruneRootsFor(
+  config: Pick<Config, "pruneEnabled" | "retentionKeep" |
+    "archiveSources" | "remoteRoot">,
+): string[] {
   if (!config.pruneEnabled || !config.retentionKeep ||
       !config.archiveSources.length) return [];
   return config.archiveSources.map((s) =>
     "/" + [config.remoteRoot, s.remote].filter(Boolean).join("/"));
 }
 
-export function configSummary(config) {
+export function configSummary(config: Config): ConfigSummary {
   return {
     tz: config.tz,
     backupSources: config.backupSources,

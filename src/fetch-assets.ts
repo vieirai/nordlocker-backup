@@ -16,11 +16,37 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-const REPO_MANIFEST = path.join(
-  path.dirname(fileURLToPath(import.meta.url)), "..", "assets", "MANIFEST.sha256");
+export interface AssetManifestEntry {
+  sha256: string;
+  relPath: string;
+}
 
-export function readManifest(manifestPath = REPO_MANIFEST) {
-  const entries = [];
+export type AssetFetch = (
+  url: string,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export interface EnsureAssetsOptions {
+  webDir: string;
+  baseUrl: string;
+  log?: (message: string) => void;
+  manifestPath?: string;
+  fetchImpl?: AssetFetch;
+}
+
+export interface EnsureAssetsResult {
+  downloaded: string[];
+  present: string[];
+}
+
+const REPO_MANIFEST = path.join(
+  path.dirname(fileURLToPath(import.meta.url)), "..", "..", "assets",
+  "MANIFEST.sha256");
+
+export function readManifest(
+  manifestPath: string = REPO_MANIFEST,
+): AssetManifestEntry[] {
+  const entries: AssetManifestEntry[] = [];
   for (const line of fs.readFileSync(manifestPath, "utf8").trim().split("\n")) {
     const m = line.match(/^([0-9a-f]{64})\s+(.+)$/);
     if (m) entries.push({ sha256: m[1], relPath: m[2].trim() });
@@ -29,17 +55,21 @@ export function readManifest(manifestPath = REPO_MANIFEST) {
   return entries;
 }
 
-const sha256File = (p) =>
+const sha256File = (p: string): string =>
   createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 
 // Ensure every pinned asset exists under webDir with the pinned hash.
 // Returns {downloaded: [...], present: [...]}. Throws (fail-closed) on
 // network error, HTTP error, or hash mismatch.
-export async function ensureAssets({ webDir, baseUrl, log = () => {},
-                                     manifestPath = REPO_MANIFEST,
-                                     fetchImpl = fetch } = {}) {
+export async function ensureAssets({
+  webDir,
+  baseUrl,
+  log = () => {},
+  manifestPath = REPO_MANIFEST,
+  fetchImpl = fetch,
+}: EnsureAssetsOptions): Promise<EnsureAssetsResult> {
   const entries = readManifest(manifestPath);
-  const downloaded = [], present = [];
+  const downloaded: string[] = [], present: string[] = [];
   for (const { sha256, relPath } of entries) {
     const dest = path.join(webDir, relPath);
     if (fs.existsSync(dest) && sha256File(dest) === sha256) {
@@ -49,15 +79,16 @@ export async function ensureAssets({ webDir, baseUrl, log = () => {},
     const name = path.basename(relPath);
     const url = `${baseUrl.replace(/\/+$/, "")}/${name}`;
     log(`fetching pinned Nord asset ${name} from Nord CDN (first run)`);
-    let res;
+    let res: Response;
     try {
       res = await fetchImpl(url, {
         headers: { "User-Agent": "nordlocker-backup asset fetch" },
         redirect: "follow",
       });
     } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
       throw new Error(
-        `could not download pinned asset ${name} (${e.message}). ` +
+        `could not download pinned asset ${name} (${message}). ` +
         `Check network/DNS from the container, then restart.`);
     }
     if (!res.ok) {

@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { walkFiles, matchesArchiveExclude, isBenignSqliteQuickCheck,
-  includeSharedDumpsForSource } from "../src/archive-db.mjs";
+  includeSharedDumpsForSource } from "../src/archive-db.js";
 
 test("walk cap applies to matched DB files, not total files walked", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nlb-walk-"));

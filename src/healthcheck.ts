@@ -5,9 +5,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-const configDir = process.env.NL_CONFIG_DIR || "/config";
-const port = Number(process.env.NL_BRIDGE_PORT || 8787);
-let token = process.env.BRIDGE_TOKEN || "";
+const configDir: string = process.env.NL_CONFIG_DIR || "/config";
+const port: number = Number(process.env.NL_BRIDGE_PORT || 8787);
+let token: string = process.env.BRIDGE_TOKEN || "";
 if (!token) {
   try {
     token = fs.readFileSync(path.join(configDir, "bridge-token.txt"), "utf8")

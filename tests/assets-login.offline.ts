@@ -8,11 +8,45 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { ensureAssets, readManifest } from "../src/fetch-assets.mjs";
+import { fileURLToPath } from "node:url";
+import { ensureAssets, readManifest } from "../src/fetch-assets.js";
 
-const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
+interface FakeManifestDir {
+  dir: string;
+  manifest: string;
+}
 
-function fakeManifestDir(files) {
+interface SyntheticIdentityFixture {
+  salt_b64: string;
+  encrypted_private_key_b64: string;
+  public_key_b64: string;
+  plain_b64: string;
+}
+
+const sha256 = (buf: Buffer): string =>
+  createHash("sha256").update(buf).digest("hex");
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null &&
+    !Array.isArray(value);
+}
+
+function isSyntheticIdentityFixture(
+  value: unknown,
+): value is SyntheticIdentityFixture {
+  return isRecord(value) &&
+    typeof value.salt_b64 === "string" &&
+    typeof value.encrypted_private_key_b64 === "string" &&
+    typeof value.public_key_b64 === "string" &&
+    typeof value.plain_b64 === "string";
+}
+
+function privateKeyB64FromJson(text: string): unknown {
+  const parsed: unknown = JSON.parse(text);
+  return isRecord(parsed) ? parsed.private_key_b64 : undefined;
+}
+
+function fakeManifestDir(files: Record<string, Buffer>): FakeManifestDir {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nlb-test-"));
   const manifest = path.join(dir, "MANIFEST.sha256");
   fs.writeFileSync(manifest, Object.entries(files)
@@ -21,13 +55,15 @@ function fakeManifestDir(files) {
 }
 
 test("asset fetch downloads, verifies, and is idempotent", async () => {
-  const files = { "a.js": Buffer.from("alpha"), "b.wasm": Buffer.from("beta") };
+  const files: Record<string, Buffer<ArrayBuffer>> = {
+    "a.js": Buffer.from("alpha"), "b.wasm": Buffer.from("beta"),
+  };
   const { dir, manifest } = fakeManifestDir(files);
   const webDir = path.join(dir, "web");
   let fetches = 0;
-  const fetchImpl = async (url) => {
+  const fetchImpl = async (url: string): Promise<Response> => {
     fetches++;
-    const name = url.split("/").at(-1);
+    const name = url.split("/").at(-1) ?? "";
     return new Response(files[name], { status: 200 });
   };
   const first = await ensureAssets(
@@ -46,7 +82,7 @@ test("asset fetch downloads, verifies, and is idempotent", async () => {
 });
 
 test("asset fetch fails closed on hash mismatch and HTTP error", async () => {
-  const files = { "a.js": Buffer.from("alpha") };
+  const files: Record<string, Buffer<ArrayBuffer>> = { "a.js": Buffer.from("alpha") };
   const { dir, manifest } = fakeManifestDir(files);
   await assert.rejects(
     ensureAssets({ webDir: path.join(dir, "web1"),
@@ -106,15 +142,22 @@ print(json.dumps({
       setup.stderr.slice(0, 200));
     return;
   }
-  const fixture = JSON.parse(setup.stdout);
-  const helper = path.join(process.cwd(), "tools/unlock-identity.py");
+  const fixtureJson: unknown = JSON.parse(setup.stdout);
+  if (!isSyntheticIdentityFixture(fixtureJson)) {
+    throw new Error("synthetic identity setup returned unexpected JSON");
+  }
+  const fixture: SyntheticIdentityFixture = fixtureJson;
+  // Compiled tests live in dist/tests/, two levels below the repo root.
+  const helper = path.join(
+    path.dirname(fileURLToPath(import.meta.url)), "..", "..", "tools",
+    "unlock-identity.py");
   const ok = spawnSync("python3", [helper], {
     encoding: "utf8",
     input: JSON.stringify({ ...fixture,
       cloud_password: "correct horse battery staple" }),
   });
   assert.equal(ok.status, 0, ok.stderr);
-  assert.equal(JSON.parse(ok.stdout).private_key_b64, fixture.plain_b64);
+  assert.equal(privateKeyB64FromJson(ok.stdout), fixture.plain_b64);
   const bad = spawnSync("python3", [helper], {
     encoding: "utf8",
     input: JSON.stringify({ ...fixture, cloud_password: "wrong" }),

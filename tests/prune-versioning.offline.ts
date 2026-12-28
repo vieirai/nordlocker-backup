@@ -3,13 +3,73 @@
 //   node --test tests/
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { NLClient } from "../client/lib/nlclient.mjs";
-import { PruneScopeError, assertPruneScope, datedSetPath,
-  isValidDateName, selectPruneSets, validateTestRoot } from "../client/lib/prune.mjs";
-import { classifyExistingPut, isUnderVersions, pickVersionPath,
-  versionPathFor } from "../bridge/versioning.mjs";
+import {
+  NLClient,
+  type CoreNode, type CoreUuid, type NLCore, type SoftDeleteError,
+} from "../client/lib/nlclient.js";
+import {
+  PruneScopeError, assertPruneScope, datedSetPath, isValidDateName,
+  selectPruneSets, validateTestRoot, type DatedSet,
+} from "../client/lib/prune.js";
+import {
+  classifyExistingPut, isUnderVersions, pickVersionPath, versionPathFor,
+} from "../bridge/versioning.js";
 
-const ROOTS = ["/backups/appdata", "/backups/flash"];
+// Mocked NLCore surface exercised by NLClient.softDeleteNode /
+// listSoftDeleted / trashSize in this suite. The fake node reference uses
+// a plain string journal id, unlike the core's uuid-shaped handles.
+interface FakeNode extends Omit<CoreNode, "reference" | "mountedRoot"> {
+  reference: { journalId: string; sequence: number };
+  mountedRoot: null;
+}
+
+interface DeleteCall {
+  reference: FakeNode["reference"];
+  type: number;
+}
+
+interface FakeCore {
+  DeletionType: { SOFT: number; HARD: number };
+  Journal: {
+    forceRefreshLocalState(): Promise<{ value: null }>;
+    listNodes(
+      journalId: unknown,
+      parentId: CoreUuid,
+    ): Promise<{ value: FakeNode[] }>;
+    deleteNode(
+      reference: FakeNode["reference"],
+      type: number,
+    ): {
+      result(): Promise<
+        { value: null } | { error: { code: number; message: string } }
+      >;
+    };
+    listSoftDeletedNodes(): Promise<{
+      value: Array<{
+        node: {
+          name: string;
+          nodeType: number;
+          size: number;
+          nodeId: CoreUuid;
+        };
+        deletedAt: number;
+        expiresAt: number;
+      }>;
+    }>;
+    softDeletedNodesStorageSize(): Promise<{ value: number }>;
+  };
+}
+
+interface FakeClientOptions {
+  failOnDeleteCall?: number;
+}
+
+interface FakeClientResult {
+  client: NLClient;
+  deleteCalls: DeleteCall[];
+}
+
+const ROOTS: readonly string[] = ["/backups/appdata", "/backups/flash"];
 
 // --- scope guard -----------------------------------------------------------
 test("scope guard accepts dated appdata/flash sets and paths inside them", () => {
@@ -85,7 +145,7 @@ test("isValidDateName", () => {
 });
 
 // --- prune selection -------------------------------------------------------
-const set = (kind, date, isDir = true) =>
+const set = (kind: string, date: string, isDir = true): DatedSet =>
   ({ root: `/backups/${kind}`, date, isDir,
      path: `/backups/${kind}/${date}` });
 
@@ -117,25 +177,34 @@ test("selection keepLatest=2, single set never pruned, junk ignored", () => {
 
 test("selection refuses keepLatest < 1", () => {
   for (const n of [0, -1, 1.5, "1", 53]) {
-    assert.throws(() => selectPruneSets([], { keepLatest: n }),
+    // "1" is intentionally invalid input: the runtime guard must refuse it.
+    assert.throws(
+      () => selectPruneSets([], { keepLatest: n as number }),
       PruneScopeError, String(n));
   }
 });
 
 // --- NLClient soft delete against a mocked core ----------------------------
 let seq = 0;
-function fakeNode(name, isDir, size = 0) {
+function fakeNode(name: string, isDir: boolean, size = 0): FakeNode {
   seq++;
   return { name, nodeType: isDir ? 1 : 0, size, modTime: 0,
            nodeId: { low: BigInt(seq), high: 0n },
            reference: { journalId: "J", sequence: seq }, mountedRoot: null };
 }
-function fakeClient({ failOnDeleteCall = -1 } = {}) {
-  const root = { low: 0n, high: 0n };
-  const children = new Map(); // parent nodeId object -> [raw nodes]
-  const add = (parent, node, kids = []) => {
-    if (!children.has(parent)) children.set(parent, []);
-    children.get(parent).push(node);
+function fakeClient(
+  { failOnDeleteCall = -1 }: FakeClientOptions = {},
+): FakeClientResult {
+  const root: CoreUuid = { low: 0n, high: 0n };
+  // parent nodeId object -> [raw nodes]
+  const children = new Map<CoreUuid, FakeNode[]>();
+  const add = (parent: CoreUuid, node: FakeNode, kids: FakeNode[] = []): FakeNode => {
+    let siblings = children.get(parent);
+    if (!siblings) {
+      siblings = [];
+      children.set(parent, siblings);
+    }
+    siblings.push(node);
     if (kids.length) children.set(node.nodeId, kids);
     return node;
   };
@@ -146,15 +215,16 @@ function fakeClient({ failOnDeleteCall = -1 } = {}) {
     fakeNode("sub", true),
     fakeNode("c.tar", false, 10),
   ]);
-  const sub = children.get(old.nodeId).find((n) => n.name === "sub");
+  const sub = children.get(old.nodeId)?.find((n) => n.name === "sub");
+  if (!sub) throw new Error("fake tree is missing the sub directory");
   children.set(sub.nodeId, [fakeNode("b.tar", false, 50)]);
   add(appdata.nodeId, fakeNode("2026-12-20", true),
     [fakeNode("new.tar", false, 200)]);
   const photos = add(unraid.nodeId, fakeNode("photos", true),
     [fakeNode("keep.jpg", false, 999)]);
 
-  const deleteCalls = [];
-  const core = {
+  const deleteCalls: DeleteCall[] = [];
+  const core: FakeCore = {
     DeletionType: { SOFT: 0, HARD: 1 },
     Journal: {
       forceRefreshLocalState: async () => ({ value: null }),
@@ -176,8 +246,10 @@ function fakeClient({ failOnDeleteCall = -1 } = {}) {
       softDeletedNodesStorageSize: async () => ({ value: 12345 }),
     },
   };
-  const client = new NLClient(core, root, null,
-    { expires_at: "2999-01-01", renew_expires_at: "2999-01-01" });
+  const client = new NLClient(core as unknown as NLCore, root, null, {
+    token: "test-token", renew_token: "test-renew-token",
+    expires_at: "2999-01-01", renew_expires_at: "2999-01-01",
+  });
   return { client, deleteCalls };
 }
 
@@ -219,7 +291,10 @@ test("softDeleteNode scope guard fires before any core delete", async () => {
 test("softDeleteNode stops at first failure, reports progress", async () => {
   const { client, deleteCalls } = fakeClient({ failOnDeleteCall: 2 });
   await assert.rejects(client.softDeleteNode("/backups/appdata/2026-12-13", { roots: ROOTS }),
-    (e) => e.deletedSoFar === 1 && !!e.failedPath);
+    (e: unknown) => {
+      const failure = e as SoftDeleteError;
+      return failure.deletedSoFar === 1 && !!failure.failedPath;
+    });
   assert.equal(deleteCalls.length, 2);
 });
 
@@ -237,7 +312,7 @@ test("listSoftDeleted / trashSize mapping", async () => {
   assert.equal(trash.length, 1);
   assert.equal(trash[0].name, "2026-12-06");
   assert.equal(trash[0].isDir, true);
-  assert.equal(trash[0].expiresAt - trash[0].deletedAt, 30 * 86400000);
+  assert.equal(trash[0].expiresAt! - trash[0].deletedAt!, 30 * 86400000);
   assert.equal(await client.trashSize(), 12345);
 });
 

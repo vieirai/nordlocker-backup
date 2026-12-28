@@ -26,10 +26,84 @@ import {
   CONFIG_PATHS, PINNED_WEB_VERSION, loadCore, renewToken, sealDeviceKey,
   unwrapCoreResult, throwOnCoreError, uuidObjToString, uuidToObj,
   writeJson600,
-} from "../client/lib/nlclient.mjs";
+  type CoreRegisterDeviceValue, type CoreSessionParams,
+  type CoreUnlockValue, type NordToken,
+} from "../client/lib/nlclient.js";
+import type { CredentialsConfig } from "./config.js";
+
+export type LoginCredentials = CredentialsConfig;
+
+export interface RunLoginOptions {
+  log?: (message: string) => void;
+  credentials?: LoginCredentials | null;
+  replaceExisting?: boolean;
+}
+
+export interface RunLoginResult {
+  expiresAt: string;
+  renewExpiresAt: string | undefined;
+}
+
+export type LoginResult = RunLoginResult;
+
+interface PromptOptions {
+  hidden?: boolean;
+}
+
+type MutableReadlineInterface = readline.Interface & {
+  _writeToOutput?: (chunk: string) => void;
+};
+
+interface SessionRequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+}
+
+interface SessionResponse {
+  res: Response;
+  url: string;
+  text: string;
+}
+
+interface SessionJsonResponse {
+  res: Response;
+  data: unknown;
+}
+
+interface UnlockIdentityOptions {
+  salt: string;
+  encryptedPrivateKey: string;
+  publicKey: string;
+  cloudPassword: string;
+}
+
+interface IdentityKey {
+  salt: string;
+  encrypted_private_key: string;
+  public_key: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null &&
+    !Array.isArray(value);
+}
+
+function isNordToken(value: unknown): value is NordToken {
+  return isRecord(value) &&
+    typeof value.token === "string" &&
+    typeof value.renew_token === "string" &&
+    typeof value.expires_at === "string" &&
+    (value.renew_expires_at === undefined ||
+      typeof value.renew_expires_at === "string") &&
+    (value.device_id === undefined || value.device_id === null ||
+      typeof value.device_id === "string") &&
+    (value.user_uuid === undefined ||
+      typeof value.user_uuid === "string");
+}
 
 const API = "https://api.nordlocker.com";
-const HEADERS = {
+const HEADERS: Record<string, string> = {
   "X-NordLocker-Client":
     `platform="web", version="${PINNED_WEB_VERSION}", os="Linux", browser="Chrome 143"`,
   "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
@@ -37,18 +111,25 @@ const HEADERS = {
   Origin: "https://cloud.nordlocker.com",
   Referer: "https://cloud.nordlocker.com/",
 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 // --- prompts (hidden for secrets) -------------------------------------------
-function prompt(question, { hidden = false } = {}) {
+function prompt(
+  question: string,
+  { hidden = false }: PromptOptions = {},
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const rl = readline.createInterface(
-      { input: process.stdin, output: process.stderr, terminal: true });
+      { input: process.stdin, output: process.stderr, terminal: true },
+    ) as MutableReadlineInterface;
     if (hidden) {
       // Mute echo after the question is written.
       const origWrite = rl._writeToOutput?.bind(rl);
       let muted = false;
-      rl._writeToOutput = (s) => { if (!muted) process.stderr.write(s); };
+      rl._writeToOutput = (s: string) => {
+        if (!muted) process.stderr.write(s);
+      };
       rl.question(question, (answer) => {
         muted = false;
         process.stderr.write("\n");
@@ -66,8 +147,9 @@ function prompt(question, { hidden = false } = {}) {
 
 // --- tiny cookie jar + redirect-following fetch ------------------------------
 class Session {
-  constructor() { this.cookies = new Map(); }
-  storeCookies(res, url) {
+  private readonly cookies = new Map<string, string>();
+
+  storeCookies(res: Response, url: string): void {
     const setCookies = res.headers.getSetCookie?.() || [];
     for (const line of setCookies) {
       const [pair] = line.split(";");
@@ -78,9 +160,9 @@ class Session {
       }
     }
   }
-  cookieHeader(url) {
+  cookieHeader(url: string): string {
     const host = new URL(url).host;
-    const pairs = [];
+    const pairs: string[] = [];
     for (const [k, v] of this.cookies) {
       const [h, name] = [k.slice(0, k.indexOf(":")), k.slice(k.indexOf(":") + 1)];
       // Host-only-ish matching, plus parent-domain cookies for nordaccount.
@@ -89,7 +171,10 @@ class Session {
     }
     return pairs.join("; ");
   }
-  async request(url, { method = "GET", headers = {}, body = null } = {}) {
+  async request(
+    url: string,
+    { method = "GET", headers = {}, body = null }: SessionRequestOptions = {},
+  ): Promise<SessionResponse> {
     let current = url, curMethod = method, curBody = body;
     for (let hop = 0; hop < 15; hop++) {
       const cookie = this.cookieHeader(current);
@@ -114,7 +199,10 @@ class Session {
     }
     throw new Error("too many redirects during login");
   }
-  async postForm(url, fields) {
+  async postForm(
+    url: string,
+    fields: Record<string, string>,
+  ): Promise<SessionResponse> {
     return this.request(url, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded",
@@ -122,7 +210,11 @@ class Session {
       body: new URLSearchParams(fields).toString(),
     });
   }
-  async postJson(url, obj, extraHeaders = {}) {
+  async postJson(
+    url: string,
+    obj: unknown,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<SessionJsonResponse> {
     const res = await fetch(url, {
       method: "POST",
       headers: { ...HEADERS, "Content-Type": "application/json",
@@ -130,23 +222,23 @@ class Session {
       body: JSON.stringify(obj),
     });
     const text = await res.text();
-    let data = null;
+    let data: unknown = null;
     try { data = JSON.parse(text); } catch {}
     return { res, data };
   }
 }
 
-const parseCsrf = (html) => {
+const parseCsrf = (html: string): string | null => {
   const m = html.match(/csrfToken(?:\\u0022|")\s*:\s*(?:\\u0022|")([^"\\]+)/);
   return m ? m[1] : null;
 };
-const pageSignals = (html) => {
+const pageSignals = (html: string): string[] => {
   const low = html.toLowerCase();
   return ["captcha", "recaptcha", "hcaptcha", "turnstile", "security key",
           "backup code", "incorrect", "invalid"]
     .filter((k) => low.includes(k));
 };
-function assertNoCaptcha(html, stage) {
+function assertNoCaptcha(html: string, stage: string): void {
   const signals = pageSignals(html).filter((s) => s.includes("captcha") ||
     s === "turnstile");
   if (signals.length) {
@@ -157,24 +249,26 @@ function assertNoCaptcha(html, stage) {
       `fallback in the README.`);
   }
 }
-function extractExchangeToken(url, html) {
+function extractExchangeToken(url: string, html: string): string | null {
   const u = new URL(url);
   if (u.searchParams.get("exchange_token")) {
     return u.searchParams.get("exchange_token");
   }
   if (u.pathname.includes("nordaccount-login-success")) {
     const parts = u.pathname.split("/").filter(Boolean);
-    if (parts.length > 1) return parts.at(-1);
+    if (parts.length > 1) return parts.at(-1) ?? null;
   }
   const m = html.match(/exchange_token["'=:\s]+([A-Za-z0-9._-]{20,})/);
   return m ? m[1] : null;
 }
 
 // --- identity unlock via libsodium helper ------------------------------------
-function unlockIdentity({ salt, encryptedPrivateKey, publicKey, cloudPassword }) {
+function unlockIdentity({
+  salt, encryptedPrivateKey, publicKey, cloudPassword,
+}: UnlockIdentityOptions): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const helper = path.join(path.dirname(fileURLToPath(import.meta.url)),
-      "..", "tools", "unlock-identity.py");
+      "..", "..", "tools", "unlock-identity.py");
     const child = spawn("python3", [helper],
       { stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
@@ -185,11 +279,25 @@ function unlockIdentity({ salt, encryptedPrivateKey, publicKey, cloudPassword })
     child.on("close", (code) => {
       if (code !== 0) {
         let msg = "identity unlock failed";
-        try { msg = JSON.parse(err).error || msg; } catch {}
+        try {
+          const parsed: unknown = JSON.parse(err);
+          if (isRecord(parsed) && typeof parsed.error === "string" &&
+              parsed.error) {
+            msg = parsed.error;
+          }
+        } catch {}
         return reject(new Error(msg));
       }
-      try { resolve(Buffer.from(JSON.parse(out).private_key_b64, "base64")); }
-      catch { reject(new Error("identity unlock helper returned bad output")); }
+      try {
+        const parsed: unknown = JSON.parse(out);
+        if (!isRecord(parsed) ||
+            typeof parsed.private_key_b64 !== "string") {
+          throw new Error("missing private_key_b64");
+        }
+        resolve(Buffer.from(parsed.private_key_b64, "base64"));
+      } catch {
+        reject(new Error("identity unlock helper returned bad output"));
+      }
     });
     child.stdin.end(JSON.stringify({
       salt_b64: salt, encrypted_private_key_b64: encryptedPrivateKey,
@@ -200,11 +308,11 @@ function unlockIdentity({ salt, encryptedPrivateKey, publicKey, cloudPassword })
 
 // RFC 6238 TOTP (SHA-1, 30s, 6 digits) from a base32 secret. Only used
 // when NORDLOCKER_TOTP_SECRET is configured for unattended re-login.
-export function totpCode(secret, nowMs = Date.now()) {
+export function totpCode(secret: string, nowMs = Date.now()): string {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   const clean = String(secret).toUpperCase().replace(/[\s=-]/g, "");
   let bits = 0, value = 0;
-  const bytes = [];
+  const bytes: number[] = [];
   for (const ch of clean) {
     const idx = alphabet.indexOf(ch);
     if (idx < 0) throw new Error("TOTP secret is not valid base32");
@@ -229,8 +337,11 @@ export function totpCode(secret, nowMs = Date.now()) {
 // credentials (optional): {username, password, cloudPassword, totpSecret}
 // from env/*_FILE for unattended login. Without it, prompts interactively.
 // Either way: one password attempt, one TOTP attempt, no retries.
-export async function runLogin({ log = console.error, credentials = null,
-                                 replaceExisting = false } = {}) {
+export async function runLogin({
+  log = console.error,
+  credentials = null,
+  replaceExisting = false,
+}: RunLoginOptions = {}): Promise<RunLoginResult> {
   if (!credentials && !process.stdin.isTTY) {
     throw new Error(
       "login is interactive: run it with a TTY, e.g. " +
@@ -267,11 +378,15 @@ export async function runLogin({ log = console.error, credentials = null,
       "?redirect_upon_open=1&redirect_uri=https://cloud.nordlocker.com/nordaccount-signup-success",
     failure_redirect_uri: "https://nordaccount.com/product/nordlocker/login/error",
   });
-  if (!init.res.ok || !init.data?.redirect_uri || !init.data?.attempt) {
+  const initData = isRecord(init.data) ? init.data : null;
+  const redirectUri = typeof initData?.redirect_uri === "string"
+    ? initData.redirect_uri : null;
+  const attempt = typeof initData?.attempt === "string"
+    ? initData.attempt : null;
+  if (!init.res.ok || !redirectUri || !attempt) {
     throw new Error(`login initiation failed: HTTP ${init.res.status}`);
   }
-  const attempt = init.data.attempt;
-  let page = await session.request(init.data.redirect_uri);
+  let page = await session.request(redirectUri);
   assertNoCaptcha(page.text, "identifier step");
   let csrf = parseCsrf(page.text);
   if (!csrf) throw new Error("no CSRF token on identifier page; login flow may have changed");
@@ -302,7 +417,7 @@ export async function runLogin({ log = console.error, credentials = null,
     }
     csrf = parseCsrf(page.text);
     if (!csrf) throw new Error("no CSRF token on MFA page; login flow may have changed");
-    let code;
+    let code: string;
     if (credentials?.totpSecret) {
       code = totpCode(credentials.totpSecret);
     } else if (credentials) {
@@ -347,10 +462,10 @@ export async function runLogin({ log = console.error, credentials = null,
   }
   const exchanged = await session.postJson(`${API}/v2/users/oauth/token`,
     { attempt, verifier, exchange_token: exchangeToken });
-  if (!exchanged.res.ok || !exchanged.data?.token) {
+  if (!exchanged.res.ok || !isNordToken(exchanged.data)) {
     throw new Error(`token exchange failed: HTTP ${exchanged.res.status}`);
   }
-  let tok = exchanged.data;
+  let tok: NordToken = exchanged.data;
   log(`Nord Account login OK. Access token expires ${tok.expires_at}; ` +
       `renew token expires ${tok.renew_expires_at} (auto-renewed while ` +
       `the container runs at least weekly).`);
@@ -359,14 +474,18 @@ export async function runLogin({ log = console.error, credentials = null,
   const auth = { Authorization: `Bearer token:${tok.token}` };
   const currentRes = await fetch(`${API}/v2/users/current`,
     { headers: { ...HEADERS, ...auth } });
-  const current = currentRes.ok ? await currentRes.json() : {};
+  const current: unknown = currentRes.ok ? await currentRes.json() : {};
   const idRes = await fetch(`${API}/v2/users/identities`,
     { headers: { ...HEADERS, ...auth } });
   if (!idRes.ok) throw new Error(`fetching identities failed: HTTP ${idRes.status}`);
-  const identities = await idRes.json();
-  const ident = Array.isArray(identities) ? identities[0] : null;
-  const key = ident?.keys?.[0];
-  if (!key?.salt || !key?.encrypted_private_key || !key?.public_key) {
+  const identities: unknown = await idRes.json();
+  const ident: unknown = Array.isArray(identities) ? identities[0] : null;
+  const keys: unknown = isRecord(ident) ? ident.keys : null;
+  const key: unknown = Array.isArray(keys) ? keys[0] : null;
+  if (!isRecord(key) || typeof key.salt !== "string" || !key.salt ||
+      typeof key.encrypted_private_key !== "string" ||
+      !key.encrypted_private_key ||
+      typeof key.public_key !== "string" || !key.public_key) {
     throw new Error(
       "no usable NordLocker identity found on this account. Set up " +
       "NordLocker (Cloud password) in the official app first.");
@@ -375,13 +494,23 @@ export async function runLogin({ log = console.error, credentials = null,
     await prompt(
       "NordLocker Cloud password (unlocks your identity key): ",
       { hidden: true });
+  const identityKey: IdentityKey = {
+    salt: key.salt,
+    encrypted_private_key: key.encrypted_private_key,
+    public_key: key.public_key,
+  };
   const privateKey = await unlockIdentity({
-    salt: key.salt, encryptedPrivateKey: key.encrypted_private_key,
-    publicKey: key.public_key, cloudPassword,
+    salt: identityKey.salt,
+    encryptedPrivateKey: identityKey.encrypted_private_key,
+    publicKey: identityKey.public_key, cloudPassword,
   });
   const publicKey = Buffer.from(
-    key.public_key.replace(/-/g, "+").replace(/_/g, "/"), "base64");
-  const currentUuid = current.uuid || tok.user_uuid;
+    identityKey.public_key.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  const currentUuidValue = isRecord(current) ? current.uuid : null;
+  const currentUuid =
+    typeof currentUuidValue === "string" && currentUuidValue
+      ? currentUuidValue
+      : typeof tok.user_uuid === "string" ? tok.user_uuid : null;
   if (!currentUuid) throw new Error("could not determine identity UUID");
   log("Identity unlocked with Cloud password.");
 
@@ -396,13 +525,13 @@ export async function runLogin({ log = console.error, credentials = null,
       backgroundError() {},
     });
   } catch {}
-  const params = {
+  const params: CoreSessionParams = {
     identityId: uuidToObj(currentUuid),
     persistentStoragePath: "/cache/nlcore",
     environment: core.Environment.PRODUCTION,
   };
   const reg = throwOnCoreError(
-    await unwrapCoreResult(
+    await unwrapCoreResult<CoreRegisterDeviceValue>(
       core.Session.registerDevice(new Uint8Array(privateKey), params),
       "registerDevice"),
     "registerDevice");
@@ -416,7 +545,7 @@ export async function runLogin({ log = console.error, credentials = null,
     core.Session.setToken(tok.token);
   }
   const unlock = throwOnCoreError(
-    await unwrapCoreResult(
+    await unwrapCoreResult<CoreUnlockValue>(
       core.Session.unlock(new Uint8Array(deviceKeyBuf), params), "unlock"),
     "unlock");
   if (!unlock?.value?.userRootJournalId) {

@@ -15,9 +15,33 @@
 
 export const VERSIONS_DIR = ".versions";
 
+export interface VersionPathOptions {
+  root?: string;
+  date?: string;
+}
+
+export interface PickVersionPathOptions extends VersionPathOptions {
+  exists: (path: string) => Promise<boolean>;
+}
+
+export interface ClassifyExistingPutOptions {
+  existingIsDir: boolean;
+  existingSize: number;
+  contentLength?: number | null;
+  metaSha1?: string | null;
+  bodySha1?: string | null;
+  underVersions?: boolean;
+}
+
+export type ExistingPutClassification =
+  | "conflict"
+  | "identical"
+  | "changed"
+  | "need-hash";
+
 // UTC date stamp for the version folder. UTC (not local) so the path does
 // not depend on container timezone.
-export function versionDateStamp(now = new Date()) {
+export function versionDateStamp(now: Date = new Date()): string {
   return now.toISOString().slice(0, 10);
 }
 
@@ -25,7 +49,8 @@ export function versionDateStamp(now = new Date()) {
 //   -> "/.versions/2026-01-01/photos/a/b.jpg"
 // With a jail root "/backups" and vaultPath inside it, versions stay
 // inside the jail: "/backups/.versions/<date>/...".
-export function versionPathFor(vaultPath, { root = "/", date } = {}) {
+export function versionPathFor(vaultPath: string,
+                               { root = "/", date }: VersionPathOptions = {}): string {
   const rootParts = String(root).split("/").filter(Boolean);
   const parts = String(vaultPath).split("/").filter(Boolean);
   const rel = parts.slice(rootParts.length);
@@ -33,7 +58,8 @@ export function versionPathFor(vaultPath, { root = "/", date } = {}) {
   return "/" + [...rootParts, VERSIONS_DIR, date, ...rel].join("/");
 }
 
-export function isUnderVersions(vaultPath, { root = "/" } = {}) {
+export function isUnderVersions(vaultPath: string,
+                                { root = "/" }: { root?: string } = {}): boolean {
   const rootParts = String(root).split("/").filter(Boolean);
   const parts = String(vaultPath).split("/").filter(Boolean);
   return parts[rootParts.length] === VERSIONS_DIR;
@@ -42,7 +68,8 @@ export function isUnderVersions(vaultPath, { root = "/" } = {}) {
 // Collision candidate: first choice is the plain version path; if taken,
 // append -v2, -v3, ... to the full file name (photo.jpg -> photo.jpg-v2).
 // `exists(path)` is injected so this stays pure/testable.
-export async function pickVersionPath(vaultPath, { root = "/", date, exists }) {
+export async function pickVersionPath(vaultPath: string,
+                                      { root = "/", date, exists }: PickVersionPathOptions): Promise<string> {
   const base = versionPathFor(vaultPath, { root, date });
   if (!(await exists(base))) return base;
   for (let n = 2; ; n++) {
@@ -68,7 +95,7 @@ export async function pickVersionPath(vaultPath, { root = "/", date, exists }) {
 // new PUT writes fresh meta, after which re-runs skip.
 export function classifyExistingPut({ existingIsDir, existingSize,
                                       contentLength = null, metaSha1 = null,
-                                      bodySha1 = null, underVersions = false }) {
+                                      bodySha1 = null, underVersions = false }: ClassifyExistingPutOptions): ExistingPutClassification {
   if (existingIsDir || underVersions) return "conflict";
   if (contentLength != null && Number(contentLength) !== Number(existingSize)) {
     return "changed";

@@ -11,11 +11,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Offline tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Typecheck and offline tests
         run: |
           node --version
-          node --test tests/*.offline.mjs
+          npm ci --no-audit --no-fund
           npm run check
+          npm test
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       # Build-only on PRs and branch pushes. Publishing happens only on

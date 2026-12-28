@@ -28,13 +28,15 @@ import * as http from "node:http";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createHash, timingSafeEqual } from "node:crypto";
-import { NLClient, NLError } from "../client/lib/nlclient.mjs";
+import { createHash, timingSafeEqual, type Hash } from "node:crypto";
+import { NLClient, NLError, type CoreUuid, type JournalId, type NodeInfo,
+  type SoftDeleteSummary, type UploadResult }
+  from "../client/lib/nlclient.js";
 import { PruneScopeError, datedSetsParent, effectivePruneRoots,
-  normalizePruneRoots, selectPruneSets, validateTestRoot }
-  from "../client/lib/prune.mjs";
+  normalizePruneRoots, selectPruneSets, validateTestRoot,
+  type DatedSet } from "../client/lib/prune.js";
 import { classifyExistingPut, isUnderVersions, pickVersionPath,
-  versionDateStamp } from "./versioning.mjs";
+  versionDateStamp } from "./versioning.js";
 
 const HOST = process.env.NL_BRIDGE_HOST || "127.0.0.1";
 const PORT = Number(process.env.NL_BRIDGE_PORT || 8787);
@@ -59,21 +61,36 @@ const PRUNE_ROOTS = normalizePruneRoots(process.env.NL_PRUNE_ROOTS || "");
 const PRUNE_TEST_ROOT = validateTestRoot(process.env.NL_PRUNE_TEST_ROOT || null);
 const MANIFEST_DIR = process.env.NL_BRIDGE_MANIFEST_DIR || path.dirname(META_FILE);
 
-const log = (obj) => console.log(JSON.stringify({ ts: new Date().toISOString(), ...obj }));
-const xmlEsc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+const log = (obj: Record<string, unknown>) =>
+  console.log(JSON.stringify({ ts: new Date().toISOString(), ...obj }));
+const xmlEsc = (s: unknown) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
   .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const hrefFor = (p, isDir) =>
+const hrefFor = (p: string, isDir: boolean) =>
   p.split("/").map(encodeURIComponent).join("/") + (isDir && !p.endsWith("/") ? "/" : "");
+// Catch variables are unknown; these preserve the original untyped
+// property-access semantics (including throwing on null/undefined).
+const errMessage = (e: unknown): unknown =>
+  e && (e as { message?: unknown }).message || e;
+const errExitCode = (e: unknown): unknown =>
+  (e as { exitCode?: unknown }).exitCode;
 
 // --- sidecar metadata (source mtime + sha1 captured at PUT time) ---------
 // NLCore does not let us set node modTime, and exposes no content hash.
 // rclone's nextcloud vendor sends X-OC-Mtime on PUT and reads oc:checksums
 // on PROPFIND, so we persist both here. Files uploaded outside the bridge
 // fall back to node modTime and no checksum.
-let meta = {};
-try { meta = JSON.parse(fs.readFileSync(META_FILE, "utf8")); } catch {}
-let metaDirty = false, metaTimer = null;
-function saveMeta() {
+interface MetaEntry {
+  mtimeMs?: number;
+  sha1?: string | null;
+  size?: number;
+}
+let meta: Record<string, MetaEntry> = {};
+try {
+  meta = JSON.parse(fs.readFileSync(META_FILE, "utf8")) as Record<string, MetaEntry>;
+} catch {}
+let metaDirty = false;
+let metaTimer: ReturnType<typeof setTimeout> | null = null;
+function saveMeta(): void {
   metaDirty = true;
   if (metaTimer) return;
   metaTimer = setTimeout(() => {
@@ -85,37 +102,43 @@ function saveMeta() {
       const tmp = META_FILE + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify(meta), { mode: 0o600 });
       fs.renameSync(tmp, META_FILE);
-    } catch (e) { log({ event: "meta-save-error", error: String(e.message).slice(0, 200) }); }
+    } catch (e) { log({ event: "meta-save-error", error: String((e as Error).message).slice(0, 200) }); }
   }, 500);
 }
 
 // --- concurrency semaphore ------------------------------------------------
-let active = 0; const waiters = [];
-async function acquire() {
+let active = 0; const waiters: Array<() => void> = [];
+async function acquire(): Promise<void> {
   if (active < MAX_CONCURRENT) { active++; return; }
-  await new Promise((r) => waiters.push(r));
+  await new Promise<void>((r) => { waiters.push(() => r()); });
   active++;
 }
-function release() {
+function release(): void {
   active--;
   const w = waiters.shift();
   if (w) w();
 }
 
 // --- vault access with listing cache --------------------------------------
-let client = null;
+let client!: NLClient; // assigned at startup, before the server listens
 let lastRefresh = 0;
-let refreshing = null;
-const listCache = new Map(); // vaultPath -> {ts, journalId, parentId, children}
-const inflightPuts = new Set();
+let refreshing: Promise<void> | null = null;
+interface ListCacheEntry {
+  ts: number;
+  journalId: JournalId;
+  parentId: CoreUuid;
+  children: NodeInfo[];
+}
+const listCache = new Map<string, ListCacheEntry>();
+const inflightPuts = new Set<string>();
 // Per-path mutex: rclone creates parent dirs concurrently from several
 // transfers; concurrent addNode for the same dir makes the core fail with
 // task-overwritten / duplicated-entry errors. Serialize MKCOL/MOVE per path.
-const pathLocks = new Map();
-async function withPathLock(key, fn) {
+const pathLocks = new Map<string, Promise<void>>();
+async function withPathLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = pathLocks.get(key) || Promise.resolve();
-  let releaseLock;
-  const cur = new Promise((r) => { releaseLock = r; });
+  let releaseLock!: () => void;
+  const cur = new Promise<void>((r) => { releaseLock = () => r(); });
   pathLocks.set(key, prev.then(() => cur));
   await prev;
   try { return await fn(); }
@@ -125,7 +148,7 @@ async function withPathLock(key, fn) {
   }
 }
 
-async function ensureFresh(force = false) {
+async function ensureFresh(force: boolean = false): Promise<void> {
   if (!force && Date.now() - lastRefresh < REFRESH_MS) return;
   if (refreshing) return refreshing;
   refreshing = (async () => {
@@ -139,10 +162,17 @@ async function ensureFresh(force = false) {
 // Resolve vault path -> {node|null, journalId, parentId, parentPath, name}
 // using cached listings where possible. Throws NLError(4) if a parent
 // component is missing.
-async function resolve(vaultPath) {
+interface ResolvedVaultPath {
+  node: NodeInfo | null;
+  journalId: JournalId;
+  parentId: CoreUuid;
+  parentPath: string;
+  name: string;
+}
+async function resolve(vaultPath: string): Promise<ResolvedVaultPath> {
   const parts = vaultPath.split("/").filter(Boolean);
-  let journalId = client.userRoot, parentId = client.userRoot;
-  let node = null, cur = "";
+  let journalId: JournalId = client.userRoot, parentId: CoreUuid = client.userRoot;
+  let node: NodeInfo | null = null, cur = "";
   for (let i = 0; i < parts.length; i++) {
     const listing = await listDir(cur || "/", journalId, parentId);
     node = listing.children.find((n) => n.name === parts[i]) || null;
@@ -165,7 +195,8 @@ async function resolve(vaultPath) {
            name: parts.at(-1) || "" };
 }
 
-async function listDir(vaultPath, journalId, parentId) {
+async function listDir(vaultPath: string, journalId: JournalId,
+                       parentId: CoreUuid): Promise<ListCacheEntry> {
   const hit = listCache.get(vaultPath);
   if (hit && Date.now() - hit.ts < CACHE_MS) return hit;
   const children = await client.listNodes(journalId, parentId);
@@ -174,24 +205,24 @@ async function listDir(vaultPath, journalId, parentId) {
   return entry;
 }
 
-function invalidate(vaultPath) { listCache.delete(vaultPath); }
+function invalidate(vaultPath: string): void { listCache.delete(vaultPath); }
 
-const parentOf = (vaultPath) =>
+const parentOf = (vaultPath: string) =>
   "/" + vaultPath.split("/").filter(Boolean).slice(0, -1).join("/");
 
 // mkdir -p for a vault directory path (used for .versions parents).
 // Each component created under its own path lock, shallow to deep.
-async function ensureDir(vaultDir) {
+async function ensureDir(vaultDir: string): Promise<void> {
   const parts = vaultDir.split("/").filter(Boolean);
   let cur = "";
   for (const part of parts) {
     cur += "/" + part;
     const dirPath = cur;
     await withPathLock("mkcol:" + dirPath, async () => {
-      let resolved;
+      let resolved: ResolvedVaultPath;
       try { resolved = await resolve(dirPath); }
       catch (e) {
-        if (e.exitCode === 4) {
+        if (errExitCode(e) === 4) {
           throw new NLError(`ensureDir: parent missing for ${dirPath}`, 4);
         }
         throw e;
@@ -215,13 +246,14 @@ async function ensureDir(vaultDir) {
 // replaces it. Updates sidecar meta to follow the node. If the subsequent
 // upload fails, the old content survives here and a retry PUT (destination
 // now absent) succeeds — no data loss either way.
-async function moveExistingToVersions(vaultPath, node) {
+async function moveExistingToVersions(vaultPath: string,
+                                      node: NodeInfo): Promise<string> {
   const date = versionDateStamp();
   const dest = await pickVersionPath(vaultPath, {
     root: ROOT, date,
     exists: async (p) => {
       try { return !!(await resolve(p)).node; }
-      catch (e) { if (e.exitCode === 4) return false; throw e; }
+      catch (e) { if (errExitCode(e) === 4) return false; throw e; }
     },
   });
   await ensureDir(parentOf(dest));
@@ -242,19 +274,23 @@ async function moveExistingToVersions(vaultPath, node) {
   return dest;
 }
 
-function nodeMtimeMs(vaultPath, node) {
+function nodeMtimeMs(vaultPath: string, node: NodeInfo): number {
   const m = meta[vaultPath];
   if (m && m.mtimeMs) return m.mtimeMs;
   return node.modTime || 0;
 }
-function etagFor(vaultPath, node) {
+function etagFor(vaultPath: string, node: NodeInfo): string {
   const m = meta[vaultPath];
   const basis = m && m.sha1 ? m.sha1 : `${node.nodeIdStr}-${node.size}-${node.modTime}`;
   return `"${basis}"`;
 }
 
-function propfindXml(entries) {
-  // entries: [{href, node|null(isDir root), vaultPath}]
+interface PropfindEntry {
+  href: string;
+  node: NodeInfo | null; // null = root dir
+  vaultPath: string;
+}
+function propfindXml(entries: PropfindEntry[]): string {
   const body = entries.map(({ href, node, vaultPath }) => {
     const isDir = !node || node.isDir;
     const mtime = node ? nodeMtimeMs(vaultPath, node) : Date.now();
@@ -262,7 +298,7 @@ function propfindXml(entries) {
     return `<D:response><D:href>${xmlEsc(href)}</D:href><D:propstat><D:prop>` +
       `<D:displayname>${xmlEsc(vaultPath.split("/").filter(Boolean).at(-1) || "")}</D:displayname>` +
       `<D:resourcetype>${isDir ? "<D:collection/>" : ""}</D:resourcetype>` +
-      (isDir ? "" : `<D:getcontentlength>${node.size}</D:getcontentlength>`) +
+      (node && !node.isDir ? `<D:getcontentlength>${node.size}</D:getcontentlength>` : "") +
       `<D:getlastmodified>${new Date(mtime).toUTCString()}</D:getlastmodified>` +
       (node ? `<D:getetag>${xmlEsc(etagFor(vaultPath, node))}</D:getetag>` : "") +
       (m && m.sha1 && !isDir
@@ -277,10 +313,15 @@ function propfindXml(entries) {
 // Queue of chunks from the HTTP request; fill() drains exactly what the
 // core reader asks for, with backpressure on the socket.
 class BodyQueue {
-  constructor(req) {
-    this.chunks = []; this.buffered = 0; this.ended = false; this.error = null;
-    this.waiter = null; this.req = req;
-    req.on("data", (c) => {
+  chunks: Buffer[] = [];
+  buffered = 0;
+  ended = false;
+  error: Error | null = null;
+  waiter: (() => void) | null = null;
+  req: http.IncomingMessage;
+  constructor(req: http.IncomingMessage) {
+    this.req = req;
+    req.on("data", (c: Buffer) => {
       this.chunks.push(c); this.buffered += c.length;
       if (this.buffered > 16 * 1024 * 1024) req.pause();
       this.wake();
@@ -291,14 +332,14 @@ class BodyQueue {
       this.error = new Error("request aborted"); this.ended = true; this.wake();
     });
   }
-  wake() { if (this.waiter) { const w = this.waiter; this.waiter = null; w(); } }
-  async readInto(buf, want, hash) {
+  wake(): void { if (this.waiter) { const w = this.waiter; this.waiter = null; w(); } }
+  async readInto(buf: Uint8Array, want: number, hash: Hash): Promise<number> {
     let filled = 0;
     while (filled < want) {
       if (this.chunks.length === 0) {
         if (this.error) throw this.error;
         if (this.ended) break;
-        await new Promise((r) => { this.waiter = r; });
+        await new Promise<void>((r) => { this.waiter = () => r(); });
         continue;
       }
       const c = this.chunks[0];
@@ -315,25 +356,34 @@ class BodyQueue {
   }
 }
 
-async function spoolBody(req, hash) {
+interface SpooledBody {
+  tmp: string;
+  size: number;
+}
+async function spoolBody(req: http.IncomingMessage, hash: Hash): Promise<SpooledBody> {
   const tmp = path.join(os.tmpdir(), `nl-bridge-put-${process.pid}-${Date.now()}.tmp`);
   const fd = fs.openSync(tmp, "w", 0o600);
   let size = 0;
   try {
-    for await (const c of req) { fs.writeSync(fd, c); hash.update(c); size += c.length; }
+    for await (const c of req) {
+      const chunk: Buffer = c;
+      fs.writeSync(fd, chunk); hash.update(chunk); size += chunk.length;
+    }
   } finally { fs.closeSync(fd); }
   return { tmp, size };
 }
 
 // --- HTTP handling ----------------------------------------------------------
-function send(res, status, body = "", headers = {}) {
+function send(res: http.ServerResponse, status: number,
+              body: string | Buffer = "",
+              headers: http.OutgoingHttpHeaders = {}): number {
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
   res.writeHead(status, { "Content-Length": buf.length, ...headers });
   res.end(buf);
   return buf.length;
 }
 
-function checkAuth(req) {
+function checkAuth(req: http.IncomingMessage): boolean {
   if (!AUTH_TOKEN) return true;
   const h = req.headers.authorization || "";
   let presented = null;
@@ -346,7 +396,7 @@ function checkAuth(req) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-const toVaultPath = (urlPath) => {
+const toVaultPath = (urlPath: string) => {
   const rel = urlPath.split("/").filter(Boolean);
   const rootParts = ROOT.split("/").filter(Boolean);
   return "/" + [...rootParts, ...rel].join("/");
@@ -354,7 +404,7 @@ const toVaultPath = (urlPath) => {
 // rclone's nextcloud vendor requires the URL to end /dav/files/USERNAME;
 // strip that prefix (and re-add it to hrefs) so vendor=nextcloud works,
 // which is what makes rclone send X-OC-Mtime and read oc:checksums.
-function stripDavPrefix(p) {
+function stripDavPrefix(p: string): { path: string; prefix: string } {
   const m = p.match(/^\/dav\/files\/[^/]+(\/.*)?$/);
   if (!m) return { path: p, prefix: "" };
   return { path: m[1] || "/", prefix: p.slice(0, p.length - (m[1] || "").length) };
@@ -369,7 +419,34 @@ function stripDavPrefix(p) {
 // the outcome. DELETE WebDAV stays 405; this is the only delete path.
 let pruneInProgress = false;
 
-function writeManifest(manifestPath, manifest) {
+interface PruneRequestBody {
+  keepLatest?: unknown;
+  dryRun?: unknown;
+  roots?: unknown;
+}
+interface PruneResultEntry {
+  path: string;
+  deletedCount?: number;
+  fileCount?: number;
+  totalBytes?: number;
+  error?: string;
+  deletedSoFar?: unknown;
+}
+interface PruneManifest {
+  ts: string;
+  dryRun: boolean;
+  keepLatest: unknown;
+  roots: string[];
+  testMode: boolean;
+  testRoot: string | null;
+  parents: Record<string, { path: string; missing: boolean }>;
+  keep: string[];
+  ignored: string[];
+  prune: SoftDeleteSummary[];
+  trashBefore: { count: number; size: number };
+  outcome: unknown;
+}
+function writeManifest(manifestPath: string, manifest: PruneManifest): void {
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
   const fd = fs.openSync(manifestPath, "w", 0o600);
   try {
@@ -379,17 +456,21 @@ function writeManifest(manifestPath, manifest) {
   fs.chmodSync(manifestPath, 0o600);
 }
 
-async function handlePrune(req, res) {
-  const chunks = [];
+async function handlePrune(req: http.IncomingMessage,
+                           res: http.ServerResponse) {
+  const chunks: Buffer[] = [];
   let bodyBytes = 0;
   for await (const c of req) {
-    bodyBytes += c.length;
+    const chunk: Buffer = c;
+    bodyBytes += chunk.length;
     if (bodyBytes > 65536) return send(res, 413, "body too large");
-    chunks.push(c);
+    chunks.push(chunk);
   }
-  let body = {};
+  let body: PruneRequestBody = {};
   if (bodyBytes > 0) {
-    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as PruneRequestBody;
+    }
     catch { return send(res, 400, "invalid JSON body"); }
   }
   const keepLatest = body.keepLatest ?? 1;
@@ -400,7 +481,7 @@ async function handlePrune(req, res) {
   let roots = PRUNE_ROOTS;
   if (body.roots !== undefined) {
     try { roots = normalizePruneRoots(body.roots); }
-    catch (e) { return send(res, 400, e.message); }
+    catch (e) { return send(res, 400, (e as Error).message); }
     if (!roots.length || roots.some((r) => !PRUNE_ROOTS.includes(r))) {
       return send(res, 400,
         `roots must be a non-empty subset of configured prune roots ${PRUNE_ROOTS}`);
@@ -423,12 +504,13 @@ async function handlePrune(req, res) {
   pruneInProgress = true;
   try {
     await ensureFresh(true);
-    const sets = [], parents = {};
+    const sets: DatedSet[] = [];
+    const parents: Record<string, { path: string; missing: boolean }> = {};
     for (const root of roots) {
       const parent = datedSetsParent(root, { testRoot: PRUNE_TEST_ROOT });
-      let resolved = null;
+      let resolved: ResolvedVaultPath | null = null;
       try { resolved = await resolve(parent); }
-      catch (e) { if (e.exitCode !== 4) throw e; }
+      catch (e) { if (errExitCode(e) !== 4) throw e; }
       if (!resolved || !resolved.node) {
         parents[root] = { path: parent, missing: true };
         continue;
@@ -442,7 +524,7 @@ async function handlePrune(req, res) {
       }
     }
     let selection;
-    try { selection = selectPruneSets(sets, { keepLatest, roots: effectiveRoots }); }
+    try { selection = selectPruneSets(sets, { keepLatest: keepLatest as number, roots: effectiveRoots }); }
     catch (e) {
       if (e instanceof PruneScopeError) return send(res, 400, e.message);
       throw e;
@@ -450,7 +532,7 @@ async function handlePrune(req, res) {
     // Plan every set first (scope guard + full tree walk): the manifest
     // lists exactly what would be deleted, and a planning failure aborts
     // before anything is deleted.
-    const plans = [];
+    const plans: SoftDeleteSummary[] = [];
     for (const s of selection.prune) {
       plans.push(await client.softDeleteNode(s.path,
         { dryRun: true, roots, testRoot: PRUNE_TEST_ROOT, refresh: false }));
@@ -462,7 +544,7 @@ async function handlePrune(req, res) {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const manifestPath = path.join(MANIFEST_DIR,
       `prune-manifest-${stamp}-${process.pid}.json`);
-    const manifest = {
+    const manifest: PruneManifest = {
       ts: new Date().toISOString(), dryRun, keepLatest, roots,
       testMode: !!PRUNE_TEST_ROOT, testRoot: PRUNE_TEST_ROOT,
       parents,
@@ -475,7 +557,7 @@ async function handlePrune(req, res) {
           testMode: !!PRUNE_TEST_ROOT,
           keep: manifest.keep, prune: plans.map((p) => p.path),
           manifest: path.basename(manifestPath) });
-    const results = [];
+    const results: PruneResultEntry[] = [];
     if (!dryRun) {
       for (const plan of plans) {
         try {
@@ -488,14 +570,15 @@ async function handlePrune(req, res) {
           log({ event: "prune-set-done", path: r.path,
                 deletedCount: r.deletedCount, totalBytes: r.totalBytes });
         } catch (e) {
+          const err = e as { message?: unknown; deletedSoFar?: unknown };
           results.push({ path: plan.path,
-                         error: String(e.message || e).slice(0, 300),
-                         deletedSoFar: e.deletedSoFar ?? null });
+                         error: String(err.message || e).slice(0, 300),
+                         deletedSoFar: err.deletedSoFar ?? null });
           manifest.outcome = { results, finishedAt: new Date().toISOString(),
                                error: "stopped at first failing set" };
           writeManifest(manifestPath, manifest);
           log({ event: "prune-error", path: plan.path,
-                error: String(e.message || e).slice(0, 300) });
+                error: String(err.message || e).slice(0, 300) });
           return send(res, 500, JSON.stringify({
             dryRun, keepLatest, manifest: path.basename(manifestPath),
             results }), { "Content-Type": "application/json" });
@@ -527,10 +610,10 @@ async function handlePrune(req, res) {
   }
 }
 
-async function handle(req, res) {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
   const t0 = Date.now();
-  const url = new URL(req.url, "http://bridge");
-  let urlPath;
+  const url = new URL(req.url as string, "http://bridge");
+  let urlPath: string;
   try { urlPath = decodeURIComponent(url.pathname); }
   catch { return send(res, 400, "bad path"); }
   if (urlPath.split("/").includes("..")) return send(res, 400, "bad path");
@@ -574,7 +657,7 @@ async function handle(req, res) {
         const depth = req.headers.depth ?? "1";
         const { node, journalId, parentId } = await resolve(vaultPath);
         if (vaultPath !== ROOT && !node) { status = 404; return send(res, status, "not found"); }
-        const entries = [{ href: davPrefix + hrefFor(urlPath, !node || node.isDir), node, vaultPath }];
+        const entries: PropfindEntry[] = [{ href: davPrefix + hrefFor(urlPath, !node || node.isDir), node, vaultPath }];
         if (depth !== "0" && (!node || node.isDir)) {
           const jid = node ? (node.journalId || journalId) : journalId;
           const pid = node ? node.nodeId : parentId;
@@ -605,9 +688,10 @@ async function handle(req, res) {
         const { node } = await resolve(vaultPath);
         if (!node) { status = 404; return send(res, status, "not found"); }
         if (node.isDir) { status = 405; return send(res, status, "is a directory"); }
-        const headers = {
+        const nodeSize = node.size as number; // file nodes carry a size
+        const headers: http.OutgoingHttpHeaders = {
           "Content-Type": "application/octet-stream",
-          "Content-Length": node.size,
+          "Content-Length": nodeSize,
           ETag: etagFor(vaultPath, node),
           "Last-Modified": new Date(nodeMtimeMs(vaultPath, node)).toUTCString(),
           "Accept-Ranges": "bytes",
@@ -615,20 +699,20 @@ async function handle(req, res) {
         if (req.method === "HEAD") { status = 200; return send(res, status, "", headers); }
         // Range: serve by streaming and discarding the prefix (core has no
         // ranged download). Correct bytes, full download cost.
-        let start = 0, end = node.size - 1;
+        let start = 0, end = nodeSize - 1;
         const range = req.headers.range;
         if (range) {
           const m = range.match(/^bytes=(\d*)-(\d*)$/);
           if (!m) { status = 416; return send(res, status, "bad range"); }
           if (m[1] === "" && m[2] === "") { status = 416; return send(res, status, "bad range"); }
-          if (m[1] === "") { start = Math.max(0, node.size - Number(m[2])); }
+          if (m[1] === "") { start = Math.max(0, nodeSize - Number(m[2])); }
           else { start = Number(m[1]); if (m[2] !== "") end = Math.min(end, Number(m[2])); }
-          if (start > end || start >= node.size) {
+          if (start > end || start >= nodeSize) {
             status = 416;
             return send(res, status, "range not satisfiable",
-              { "Content-Range": `bytes */${node.size}` });
+              { "Content-Range": `bytes */${nodeSize}` });
           }
-          headers["Content-Range"] = `bytes ${start}-${end}/${node.size}`;
+          headers["Content-Range"] = `bytes ${start}-${end}/${nodeSize}`;
           headers["Content-Length"] = end - start + 1;
           status = 206;
         } else status = 200;
@@ -642,7 +726,7 @@ async function handle(req, res) {
           try {
             res.writeHead(status, headers);
             let pos = 0;
-            const sink = async (buf) => {
+            const sink = async (buf: Buffer): Promise<void> => {
               const chunkStart = pos; pos += buf.length;
               const from = Math.max(start, chunkStart);
               const to = Math.min(end + 1, pos);
@@ -650,7 +734,7 @@ async function handle(req, res) {
               const slice = buf.subarray(from - chunkStart, to - chunkStart);
               bytes += slice.length;
               if (!res.write(slice)) {
-                await new Promise((r) => res.once("drain", r));
+                await new Promise<void>((r) => res.once("drain", () => r()));
               }
               if (res.destroyed) throw new Error("client disconnected");
             };
@@ -662,10 +746,10 @@ async function handle(req, res) {
       case "MKCOL": {
         return await withPathLock("mkcol:" + vaultPath, async () => {
           await ensureFresh();
-          let resolved;
+          let resolved: ResolvedVaultPath;
           try { resolved = await resolve(vaultPath); }
           catch (e) {
-            if (e.exitCode === 4) { status = 409; return send(res, status, "parent missing"); }
+            if (errExitCode(e) === 4) { status = 409; return send(res, status, "parent missing"); }
             throw e;
           }
           if (resolved.node) {
@@ -682,10 +766,10 @@ async function handle(req, res) {
       }
       case "PUT": {
         await ensureFresh();
-        let resolved;
+        let resolved: ResolvedVaultPath;
         try { resolved = await resolve(vaultPath); }
         catch (e) {
-          if (e.exitCode === 4) { status = 409; return send(res, status, "parent missing"); }
+          if (errExitCode(e) === 4) { status = 409; return send(res, status, "parent missing"); }
           throw e;
         }
         const existing = resolved.node;
@@ -707,7 +791,8 @@ async function handle(req, res) {
         inflightPuts.add(vaultPath);
         await acquire();
         const hash = createHash("sha1");
-        let sha1Hex = null, spooled = null;
+        let sha1Hex: string | null = null;
+        let spooled: SpooledBody | null = null;
         try {
           const lenHeader = req.headers["content-length"];
           const uploadOpts = {
@@ -719,7 +804,7 @@ async function handle(req, res) {
             // reading the body (large files stream); same/unknown size
             // spools+hashes so identical content is a no-op, not a version.
             let cls = classifyExistingPut({
-              existingIsDir: false, existingSize: existing.size,
+              existingIsDir: false, existingSize: existing.size as number,
               contentLength: lenHeader !== undefined ? Number(lenHeader) : null,
               metaSha1: meta[vaultPath]?.sha1 ?? null,
             });
@@ -727,7 +812,7 @@ async function handle(req, res) {
               spooled = await spoolBody(req, hash);
               sha1Hex = hash.digest("hex");
               cls = classifyExistingPut({
-                existingIsDir: false, existingSize: existing.size,
+                existingIsDir: false, existingSize: existing.size as number,
                 contentLength: spooled.size,
                 metaSha1: meta[vaultPath]?.sha1 ?? null, bodySha1: sha1Hex,
               });
@@ -737,8 +822,9 @@ async function handle(req, res) {
               // of a touched-but-identical file). Refresh sidecar mtime so
               // the next copy skips client-side. No version created.
               const ocMtime = Number(req.headers["x-oc-mtime"]);
-              if (ocMtime > 0 && meta[vaultPath]) {
-                meta[vaultPath].mtimeMs = ocMtime * 1000;
+              const entry = meta[vaultPath];
+              if (ocMtime > 0 && entry) {
+                entry.mtimeMs = ocMtime * 1000;
                 saveMeta();
               }
               log({ event: "put-identical", path: vaultPath,
@@ -751,18 +837,19 @@ async function handle(req, res) {
             // and old content survives in .versions.
             await moveExistingToVersions(vaultPath, existing);
           }
-          let result;
+          let result: UploadResult;
           if (spooled) {
-            const fd = fs.openSync(spooled.tmp, "r");
+            const spool = spooled;
+            const fd = fs.openSync(spool.tmp, "r");
             try {
-              result = await client.uploadReader(vaultPath, spooled.size,
+              result = await client.uploadReader(vaultPath, spool.size,
                 (at, buf, n) => {
-                  const want = Math.min(n, Math.max(0, spooled.size - at));
+                  const want = Math.min(n, Math.max(0, spool.size - at));
                   if (want > 0) fs.readSync(fd, buf, 0, want, at);
                   return want;
                 }, uploadOpts);
             } finally { fs.closeSync(fd); }
-            bytes = spooled.size;
+            bytes = spool.size;
           } else if (lenHeader !== undefined) {
             const size = Number(lenHeader);
             const queue = new BodyQueue(req);
@@ -774,16 +861,17 @@ async function handle(req, res) {
           } else {
             spooled = await spoolBody(req, hash);
             sha1Hex = hash.digest("hex");
-            const fd = fs.openSync(spooled.tmp, "r");
+            const spool = spooled;
+            const fd = fs.openSync(spool.tmp, "r");
             try {
-              result = await client.uploadReader(vaultPath, spooled.size,
+              result = await client.uploadReader(vaultPath, spool.size,
                 (at, buf, n) => {
-                  const want = Math.min(n, Math.max(0, spooled.size - at));
+                  const want = Math.min(n, Math.max(0, spool.size - at));
                   if (want > 0) fs.readSync(fd, buf, 0, want, at);
                   return want;
                 }, uploadOpts);
             } finally { fs.closeSync(fd); }
-            bytes = spooled.size;
+            bytes = spool.size;
           }
           const ocMtime = Number(req.headers["x-oc-mtime"]);
           meta[vaultPath] = {
@@ -796,7 +884,7 @@ async function handle(req, res) {
             parentCache.children.push(result.node);
           } else invalidate(resolved.parentPath);
           status = 201;
-          return send(res, status, "", { ETag: etagFor(vaultPath, result.node || {}) });
+          return send(res, status, "", { ETag: etagFor(vaultPath, result.node || ({} as NodeInfo)) });
         } finally {
           if (spooled) fs.rmSync(spooled.tmp, { force: true });
           release();
@@ -806,18 +894,19 @@ async function handle(req, res) {
       case "MOVE": {
         const dest = req.headers.destination;
         if (!dest) { status = 400; return send(res, status, "missing Destination"); }
-        let destPath;
-        try { destPath = decodeURIComponent(new URL(dest).pathname); }
+        let destPath: string;
+        try { destPath = decodeURIComponent(new URL(dest as string).pathname); }
         catch { status = 400; return send(res, status, "bad Destination"); }
         if (destPath.split("/").includes("..")) { status = 400; return send(res, status, "bad Destination"); }
         const destVault = toVaultPath(stripDavPrefix(destPath).path);
         await ensureFresh();
         const src = await resolve(vaultPath);
         if (!src.node) { status = 404; return send(res, status, "not found"); }
-        let dst;
+        const srcNode = src.node;
+        let dst: ResolvedVaultPath;
         try { dst = await resolve(destVault); }
         catch (e) {
-          if (e.exitCode === 4) { status = 409; return send(res, status, "destination parent missing"); }
+          if (errExitCode(e) === 4) { status = 409; return send(res, status, "destination parent missing"); }
           throw e;
         }
         if (dst.node) {
@@ -825,7 +914,7 @@ async function handle(req, res) {
           return send(res, status, "destination exists (overwrite disabled)");
         }
         await withPathLock("move:" + destVault, () =>
-          client.moveNode(src.node, dst.journalId, dst.parentId,
+          client.moveNode(srcNode, dst.journalId, dst.parentId,
             dst.name, { refreshAfter: false }));
         // Update sidecar meta keys (file or subtree).
         for (const k of Object.keys(meta)) {
@@ -850,9 +939,9 @@ async function handle(req, res) {
       : code === 3 ? 401 : 500;
     if (status !== 404) {
       log({ event: "error", method: req.method, path: urlPath, status,
-            error: String(e && e.message || e).slice(0, 300) });
+            error: String(errMessage(e)).slice(0, 300) });
     }
-    if (!res.headersSent) return send(res, status, String(e && e.message || e).slice(0, 300));
+    if (!res.headersSent) return send(res, status, String(errMessage(e)).slice(0, 300));
     res.destroy();
   } finally {
     log({ method: req.method, path: urlPath, status, ms: Date.now() - t0, bytes });
@@ -862,14 +951,14 @@ async function handle(req, res) {
 try {
   client = await NLClient.open({ log: (s) => log({ event: "client", msg: String(s).slice(0, 300) }) });
 } catch (e) {
-  log({ event: "startup-failed", error: String(e && e.message || e).slice(0, 300),
+  log({ event: "startup-failed", error: String(errMessage(e)).slice(0, 300),
         exitCode: e instanceof NLError ? e.exitCode : 7 });
   process.exit(e instanceof NLError ? e.exitCode : 7);
 }
 await ensureFresh(true);
 const server = http.createServer((req, res) => {
-  handle(req, res).catch((e) => {
-    log({ event: "unhandled", error: String(e && e.message || e).slice(0, 300) });
+  handle(req, res).catch((e: unknown) => {
+    log({ event: "unhandled", error: String(errMessage(e)).slice(0, 300) });
     if (!res.headersSent) send(res, 500, "internal error");
   });
 });
@@ -877,7 +966,7 @@ server.headersTimeout = 120000;
 server.requestTimeout = 0; // large PUT/GET may run for hours
 setInterval(() => {
   client.maybeRenew((s) => log({ event: "renew", msg: s }))
-    .catch((e) => log({ event: "renew-error", error: String(e.message).slice(0, 200) }));
+    .catch((e: unknown) => log({ event: "renew-error", error: String((e as Error).message).slice(0, 200) }));
 }, 15 * 60 * 1000).unref();
 process.on("SIGTERM", () => { log({ event: "shutdown" }); server.close(() => process.exit(0)); });
 server.listen(PORT, HOST, () => {
