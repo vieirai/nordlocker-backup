@@ -28,12 +28,31 @@ RUN npm run build
 FROM node:22-bookworm-slim
 
 # python3 + libsodium: identity unlock helper only (tools/unlock-identity.py)
-# tar/zstd: dated archive sets. sqlite3/postgresql-client: archive DB dumps
-# (online SQLite .backup, pg_dump over the network; no docker.sock).
+# tar/zstd: dated archive sets. sqlite3/postgresql-client-19: archive DB
+# dumps (online SQLite .backup, pg_dump over the network; no docker.sock).
 # ca-certificates/tzdata: TLS + TZ schedules.
+#
+# The Postgres client comes from the PGDG repo, not Debian: bookworm's
+# default client is PostgreSQL 15, and pg_dump refuses to dump a server
+# newer than itself. Client 19 covers servers up to PG19 and still dumps
+# older ones. No Architectures line in pgdg.sources, so apt uses the
+# native arch (PGDG publishes bookworm amd64 + arm64).
 RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && install -d /usr/share/postgresql-common/pgdg \
+ && curl -fsSL \
+      -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+      https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+ && printf '%s\n' \
+      'Types: deb' \
+      'URIs: https://apt.postgresql.org/pub/repos/apt' \
+      'Suites: bookworm-pgdg' \
+      'Components: main' \
+      'Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc' \
+      > /etc/apt/sources.list.d/pgdg.sources \
+ && apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata python3 libsodium23 tar zstd sqlite3 postgresql-client \
+      tzdata python3 libsodium23 tar zstd sqlite3 postgresql-client-19 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
