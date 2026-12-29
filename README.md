@@ -176,7 +176,10 @@ docker.sock** (which is root-equivalent and never required here):
   pre-archive hook attach to the **first** archive source only, so the
   normal appdata+flash layout does not duplicate them into the flash set.
   `POSTGRES_DUMP_GLOBALS=true` also tries `pg_dumpall --globals-only`
-  (needs superuser; failure only warns).
+  (needs superuser; failure only warns). The image ships the
+  PostgreSQL 19 client (from the PGDG apt repo; Debian bookworm's
+  default is 15), so servers up to PG19 dump fine — pg_dump refuses a
+  server newer than itself, while older servers are fine.
 - **Pre-archive hook** (`PRE_ARCHIVE_HOOK=/config/hooks/pre-archive.sh`):
   your own executable, run before staging with `ARCHIVE_LOCAL`,
   `ARCHIVE_REMOTE`, `ARCHIVE_DATE`, `ARCHIVE_HOOK_OUTPUT_DIR` set; files
